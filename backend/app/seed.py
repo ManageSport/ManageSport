@@ -110,7 +110,7 @@ def _seed_facilities(db: Session) -> dict[int, Facility]:
     )
     db.add_all([facility1, facility2])
     db.flush()
-    return {facility1.id: facility1, facility2.id: facility2}
+    return {1: facility1, 2: facility2}
 
 
 def _seed_courts(db: Session, facilities: dict[int, Facility]) -> dict[str, Court]:
