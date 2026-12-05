@@ -21,16 +21,22 @@ Usage (from repo root):
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
+import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = BACKEND_DIR.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
@@ -929,16 +935,100 @@ class E2ERunner:
             )
 
 
+def _terminate_process_tree(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def _wait_for_http(url: str, label: str, timeout_s: float = 35.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    last_err: Exception | None = None
+    with httpx.Client(timeout=3.0) as client:
+        while time.monotonic() < deadline:
+            try:
+                r = client.get(url)
+                if r.status_code < 500:
+                    print(f"[servers] {label} ready ({url} -> HTTP {r.status_code})")
+                    return
+            except Exception as exc:
+                last_err = exc
+            time.sleep(0.4)
+    raise RuntimeError(f"Timed out waiting for {label} at {url}: {last_err}")
+
+
+def _start_managed_servers(api_port: int, fe_port: int) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
+    uvicorn_cmd = [
+        sys.executable,
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(api_port),
+    ]
+    npm_bin = shutil.which("npm.cmd") or shutil.which("npm") or "npm"
+    vite_cmd = [npm_bin, "run", "dev", "--", "--host", "127.0.0.1", "--port", str(fe_port), "--strictPort"]
+
+    print(f"[servers] Launching uvicorn on 127.0.0.1:{api_port} (cwd={BACKEND_DIR})")
+    be_proc = subprocess.Popen(
+        uvicorn_cmd,
+        cwd=str(BACKEND_DIR),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(f"[servers] Launching Vite on 127.0.0.1:{fe_port} (cwd={REPO_ROOT})")
+    fe_proc = subprocess.Popen(
+        vite_cmd,
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        _wait_for_http(f"http://127.0.0.1:{api_port}/health", "FastAPI/TiDB")
+        _wait_for_http(f"http://127.0.0.1:{fe_port}/", "Vite dev server")
+    except Exception:
+        _terminate_process_tree(fe_proc)
+        _terminate_process_tree(be_proc)
+        raise
+    return be_proc, fe_proc
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Live 5-role E2E QA against FastAPI + TiDB Cloud + Vite")
     parser.add_argument("--api-base", default="http://127.0.0.1:8000/api/v1")
     parser.add_argument("--fe-base", default="http://127.0.0.1:5173")
     parser.add_argument("--no-cleanup", action="store_true", help="Skip targeted TiDB cleanup after E2E")
+    parser.add_argument(
+        "--spawn-servers",
+        action="store_true",
+        help="Start uvicorn and Vite automatically on the configured ports and tear them down on exit",
+    )
     args = parser.parse_args()
 
+    api_port = urlparse(args.api_base).port or 8000
+    fe_port = urlparse(args.fe_base).port or 5173
+
+    be_proc: subprocess.Popen[bytes] | None = None
+    fe_proc: subprocess.Popen[bytes] | None = None
     runner = E2ERunner(api_base=args.api_base, fe_base=args.fe_base)
     exit_code = 0
     try:
+        if args.spawn_servers:
+            be_proc, fe_proc = _start_managed_servers(api_port, fe_port)
         runner.run_all()
         print(f"\nALL {len(runner.results)} LIVE E2E CHECKS PASSED!")
     except Exception as exc:
@@ -956,6 +1046,11 @@ def main() -> int:
                 print(f"CLEANUP ERROR: {cleanup_exc}", file=sys.stderr)
                 exit_code = 1
         runner.close()
+        if args.spawn_servers:
+            print("\n=== Shutting Down Managed Servers ===")
+            _terminate_process_tree(fe_proc)
+            _terminate_process_tree(be_proc)
+            print("[servers] Stopped Vite and uvicorn cleanly.")
 
     total = len(runner.results)
     passed = sum(1 for r in runner.results if r.passed)
