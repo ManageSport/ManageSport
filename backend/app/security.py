@@ -23,10 +23,31 @@ from .config import (
 )
 from .db import get_db
 from .errors import ApiError
-from .models import User
+from .models import RevokedToken, User
 from .timeutil import now_vn
 
 bearer_scheme = HTTPBearer(auto_error=False)
+
+SUPER_ADMIN_ROLES = frozenset({"SUPER_ADMIN", "ADMIN"})
+MANAGER_ROLES = frozenset({"BRANCH_MANAGER", "MANAGER"})
+STAFF_ROLES = frozenset({"STAFF"})
+
+
+def is_super_admin_role(role: str) -> bool:
+    return role in SUPER_ADMIN_ROLES
+
+
+def is_manager_role(role: str) -> bool:
+    return role in MANAGER_ROLES
+
+
+def _expand_allowed_roles(roles: tuple[str, ...]) -> set[str]:
+    expanded = set(roles)
+    if expanded & SUPER_ADMIN_ROLES:
+        expanded |= SUPER_ADMIN_ROLES
+    if expanded & MANAGER_ROLES:
+        expanded |= MANAGER_ROLES
+    return expanded
 
 
 # --------------------------------------------------------------------------- password
@@ -100,6 +121,52 @@ def decode_token(token: str) -> dict[str, Any]:
     return payload
 
 
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def is_token_revoked(db: Session, token: str, jti: str | None = None) -> bool:
+    token_digest = hash_token(token)
+    if db.scalar(select(RevokedToken.id).where(RevokedToken.token_hash == token_digest).limit(1)) is not None:
+        return True
+    if jti:
+        if db.scalar(select(RevokedToken.id).where(RevokedToken.jti == jti).limit(1)) is not None:
+            return True
+    return False
+
+
+def revoke_token(
+    db: Session,
+    token: str,
+    *,
+    claims: dict[str, Any] | None = None,
+    user_id: int | None = None,
+) -> RevokedToken:
+    token_digest = hash_token(token)
+    existing = db.scalar(select(RevokedToken).where(RevokedToken.token_hash == token_digest))
+    if existing is not None:
+        return existing
+    if claims is None:
+        claims = decode_token(token)
+    jti = str(claims.get("jti") or token_digest[:32])
+    existing_by_jti = db.scalar(select(RevokedToken).where(RevokedToken.jti == jti))
+    if existing_by_jti is not None:
+        return existing_by_jti
+    exp_ts = claims.get("exp")
+    expires_at = datetime.fromtimestamp(int(exp_ts)) if exp_ts else None
+    resolved_user_id = user_id if user_id is not None else (int(claims["sub"]) if claims.get("sub") else None)
+    record = RevokedToken(
+        jti=jti,
+        token_hash=token_digest,
+        user_id=resolved_user_id,
+        token_type=str(claims.get("type") or "refresh"),
+        expires_at=expires_at,
+    )
+    db.add(record)
+    db.flush()
+    return record
+
+
 # --------------------------------------------------------------------------- dependencies
 @dataclass
 class CurrentUser:
@@ -115,12 +182,16 @@ class CurrentUser:
         return self.role == "CUSTOMER"
 
     @property
+    def is_super_admin(self) -> bool:
+        return self.role in SUPER_ADMIN_ROLES
+
+    @property
     def is_staff(self) -> bool:
-        return self.role in ("STAFF", "MANAGER", "ADMIN")
+        return self.role in (STAFF_ROLES | MANAGER_ROLES | SUPER_ADMIN_ROLES)
 
     @property
     def is_manager(self) -> bool:
-        return self.role in ("MANAGER", "ADMIN")
+        return self.role in (MANAGER_ROLES | SUPER_ADMIN_ROLES)
 
 
 def get_current_user(
@@ -146,8 +217,10 @@ def get_current_user(
 
 
 def require_roles(*roles: str):
+    allowed = _expand_allowed_roles(roles)
+
     def dependency(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
-        if user.role not in roles:
+        if user.role not in allowed:
             raise ApiError(
                 403,
                 "INSUFFICIENT_PERMISSION",
@@ -160,16 +233,17 @@ def require_roles(*roles: str):
 
 
 def enforce_facility_scope(user: CurrentUser, facility_id: int) -> None:
-    """Manager/Staff chỉ được thao tác trong cơ sở được gán."""
-    if user.role == "ADMIN":
+    """Manager/Staff chỉ được thao tác trong cơ sở được gán; SUPER_ADMIN/ADMIN toàn hệ thống."""
+    if user.role in SUPER_ADMIN_ROLES:
         return
-    if user.role in ("MANAGER", "STAFF") and user.facility_id != facility_id:
-        raise ApiError(
-            403,
-            "INSUFFICIENT_PERMISSION",
-            "Bạn không có quyền thao tác trên cơ sở này.",
-            [{"facility_id": facility_id, "assigned_facility_id": user.facility_id}],
-        )
+    if user.role in (MANAGER_ROLES | STAFF_ROLES) and user.facility_id == facility_id:
+        return
+    raise ApiError(
+        403,
+        "INSUFFICIENT_PERMISSION",
+        "Bạn không có quyền thao tác trên cơ sở này.",
+        [{"facility_id": facility_id, "assigned_facility_id": user.facility_id}],
+    )
 
 
 def enforce_booking_access(user: CurrentUser, booking) -> None:

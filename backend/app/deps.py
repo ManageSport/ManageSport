@@ -8,7 +8,14 @@ from sqlalchemy.orm import Session
 from .db import get_db
 from .errors import ApiError
 from .models import Booking, Facility, User
-from .security import CurrentUser, decode_token
+from .security import (
+    CurrentUser,
+    MANAGER_ROLES,
+    STAFF_ROLES,
+    SUPER_ADMIN_ROLES,
+    decode_token,
+    get_current_user,
+)
 
 
 def get_trace_id(request: Request) -> str:
@@ -59,3 +66,47 @@ def get_optional_user(request: Request, db: Session = Depends(get_db)) -> Curren
         phone=user.phone,
         membership_tier=user.membership_tier,
     )
+
+
+def require_super_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    """Cho phép SUPER_ADMIN / ADMIN; các vai trò khác trả 403 INSUFFICIENT_PERMISSION.
+
+    Có thể dùng trực tiếp `require_super_admin(user)` hoặc làm FastAPI dependency
+    `Depends(require_super_admin)`.
+    """
+    if user.role not in SUPER_ADMIN_ROLES:
+        raise ApiError(
+            403,
+            "INSUFFICIENT_PERMISSION",
+            f"Vai trò {user.role} không có quyền quản trị hệ thống.",
+            [{"required_roles": ["SUPER_ADMIN", "ADMIN"]}],
+        )
+    return user
+
+
+def require_facility_access(
+    user: CurrentUser,
+    facility_id: int,
+    *,
+    allow_staff: bool = False,
+) -> None:
+    """Kiểm tra quyền quản lý trên cơ sở:
+    - SUPER_ADMIN / ADMIN: mọi cơ sở.
+    - BRANCH_MANAGER / MANAGER: chỉ khi user.facility_id == facility_id.
+    - STAFF (nếu allow_staff=True): chỉ khi user.facility_id == facility_id.
+    - Ngược lại: 403 INSUFFICIENT_PERMISSION.
+    """
+    if user.role in SUPER_ADMIN_ROLES:
+        return
+    allowed_scoped_roles = MANAGER_ROLES | (STAFF_ROLES if allow_staff else frozenset())
+    if user.role in allowed_scoped_roles and user.facility_id is not None and user.facility_id == facility_id:
+        return
+    raise ApiError(
+        403,
+        "INSUFFICIENT_PERMISSION",
+        "Bạn không có quyền thao tác trên cơ sở này.",
+        [{"facility_id": facility_id, "assigned_facility_id": user.facility_id}],
+    )
+
+
+ensure_facility_scope = require_facility_access

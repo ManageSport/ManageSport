@@ -1,35 +1,35 @@
-"""Nhóm 1 (mock tối thiểu): đăng nhập/refresh để lấy JWT cho các API Nhóm 4-7."""
+"""Nhóm 1: Xác thực & Tài khoản (register, login, refresh, logout, profile me)."""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from ..config import API_PREFIX
+from ..config import ACCESS_TOKEN_TTL_MINUTES, API_PREFIX
 from ..db import get_db
-from ..deps import get_trace_id
+from ..deps import get_optional_user, get_trace_id
 from ..errors import ApiError, success
 from ..models import User
+from ..schemas import (
+    LoginRequest,
+    LogoutRequest,
+    RefreshTokenRequest,
+    RegisterRequest,
+    UserMeUpdateRequest,
+)
 from ..security import (
     CurrentUser,
     create_token,
     decode_token,
     get_current_user,
+    hash_password,
+    is_token_revoked,
+    revoke_token,
     verify_password,
 )
 
-router = APIRouter(prefix=f"{API_PREFIX}", tags=["Nhóm 1 · Auth (mock)"])
-
-
-class LoginRequest(BaseModel):
-    phone: str = Field(min_length=8, max_length=20)
-    password: str = Field(min_length=6, max_length=100)
-
-
-class RefreshRequest(BaseModel):
-    refresh_token: str
+router = APIRouter(prefix=f"{API_PREFIX}", tags=["Nhóm 1 · Xác thực & Tài khoản"])
 
 
 def _user_payload(user: User) -> dict:
@@ -45,40 +45,133 @@ def _user_payload(user: User) -> dict:
     }
 
 
-@router.post("/auth/login", summary="Đăng nhập (mock Nhóm 1) — trả access/refresh token")
+def _auth_token_payload(user: User) -> dict:
+    return {
+        "access_token": create_token(user, "access"),
+        "refresh_token": create_token(user, "refresh"),
+        "token_type": "Bearer",
+        "expires_in": ACCESS_TOKEN_TTL_MINUTES * 60,
+        "user": _user_payload(user),
+    }
+
+
+@router.post("/auth/register", status_code=201, summary="Đăng ký tài khoản CUSTOMER mới")
+def register(payload: RegisterRequest, request: Request, db: Session = Depends(get_db)):
+    phone = payload.phone.strip()
+    email = payload.email.strip().lower() if payload.email else None
+    full_name = payload.full_name.strip()
+
+    if db.scalar(select(User.id).where(User.phone == phone).limit(1)) is not None:
+        raise ApiError(409, "PHONE_ALREADY_EXISTS", "Số điện thoại đã được đăng ký.")
+    if email and db.scalar(select(User.id).where(User.email == email).limit(1)) is not None:
+        raise ApiError(409, "EMAIL_ALREADY_EXISTS", "Email đã được đăng ký.")
+
+    user = User(
+        full_name=full_name,
+        phone=phone,
+        email=email,
+        password_hash=hash_password(payload.password),
+        role="CUSTOMER",
+        membership_tier="STANDARD",
+        status="ACTIVE",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return success(_auth_token_payload(user), get_trace_id(request))
+
+
+@router.post("/auth/login", summary="Đăng nhập — trả access/refresh token")
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.phone == payload.phone.strip()))
+    lookup = (payload.phone or payload.identifier or "").strip()
+    user = db.scalar(select(User).where(or_(User.phone == lookup, User.email == lookup.lower())))
     if user is None or not verify_password(payload.password, user.password_hash):
         raise ApiError(401, "INVALID_CREDENTIALS", "Số điện thoại hoặc mật khẩu không đúng.")
     if user.status != "ACTIVE":
         raise ApiError(403, "ACCOUNT_DISABLED", "Tài khoản đã bị khóa.")
+    return success(_auth_token_payload(user), get_trace_id(request))
+
+
+@router.post("/auth/refresh", summary="Cấp mới access_token từ refresh_token")
+def refresh(payload: RefreshTokenRequest, request: Request, db: Session = Depends(get_db)):
+    claims = decode_token(payload.refresh_token)
+    if claims.get("type") != "refresh":
+        raise ApiError(401, "INVALID_TOKEN", "Cần gửi refresh_token.")
+    if is_token_revoked(db, payload.refresh_token, claims.get("jti")):
+        raise ApiError(401, "TOKEN_REVOKED", "Refresh token đã bị thu hồi.")
+    user = db.get(User, int(claims["sub"]))
+    if user is None or user.status != "ACTIVE":
+        raise ApiError(401, "UNAUTHORIZED", "Tài khoản không hợp lệ.")
     return success(
         {
             "access_token": create_token(user, "access"),
-            "refresh_token": create_token(user, "refresh"),
             "token_type": "Bearer",
-            "expires_in": 1800,
-            "user": _user_payload(user),
+            "expires_in": ACCESS_TOKEN_TTL_MINUTES * 60,
         },
         get_trace_id(request),
     )
 
 
-@router.post("/auth/refresh", summary="Cấp mới access_token (mock Nhóm 1)")
-def refresh(payload: RefreshRequest, request: Request, db: Session = Depends(get_db)):
-    claims = decode_token(payload.refresh_token)
-    if claims.get("type") != "refresh":
-        raise ApiError(401, "INVALID_TOKEN", "Cần gửi refresh_token.")
-    user = db.get(User, int(claims["sub"]))
-    if user is None or user.status != "ACTIVE":
-        raise ApiError(401, "UNAUTHORIZED", "Tài khoản không hợp lệ.")
-    return success(
-        {"access_token": create_token(user, "access"), "token_type": "Bearer", "expires_in": 1800},
-        get_trace_id(request),
-    )
+@router.post("/auth/logout", summary="Đăng xuất — thu hồi refresh_token")
+def logout(
+    payload: LogoutRequest,
+    request: Request,
+    user: CurrentUser | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    if payload.refresh_token:
+        claims = decode_token(payload.refresh_token)
+        if claims.get("type") != "refresh":
+            raise ApiError(401, "INVALID_TOKEN", "Cần gửi refresh_token.")
+        token_user_id = int(claims["sub"])
+        if user is not None and token_user_id != user.id:
+            raise ApiError(403, "INSUFFICIENT_PERMISSION", "Refresh token không thuộc về tài khoản hiện tại.")
+        revoke_token(db, payload.refresh_token, claims=claims, user_id=token_user_id)
+        db.commit()
+    elif user is None:
+        raise ApiError(401, "UNAUTHORIZED", "Cần cung cấp refresh_token hoặc Authorization header.")
+    return success({"logged_out": True}, get_trace_id(request))
 
 
-@router.get("/users/me", summary="Hồ sơ người dùng hiện tại (mock Nhóm 1)")
+@router.get("/users/me", summary="Hồ sơ người dùng hiện tại")
 def me(request: Request, user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
     db_user = db.get(User, user.id)
+    return success(_user_payload(db_user), get_trace_id(request))
+
+
+@router.patch("/users/me", summary="Cập nhật hồ sơ hoặc đổi mật khẩu người dùng hiện tại")
+def update_me(
+    payload: UserMeUpdateRequest,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    db_user = db.get(User, user.id)
+    if db_user is None:
+        raise ApiError(404, "RESOURCE_NOT_FOUND", "Không tìm thấy tài khoản.")
+
+    if payload.full_name is not None:
+        db_user.full_name = payload.full_name.strip()
+
+    if payload.email is not None:
+        normalized_email = payload.email.strip().lower()
+        duplicate = db.scalar(
+            select(User.id).where(User.email == normalized_email, User.id != db_user.id).limit(1)
+        )
+        if duplicate is not None:
+            raise ApiError(409, "EMAIL_ALREADY_EXISTS", "Email đã được sử dụng bởi tài khoản khác.")
+        db_user.email = normalized_email
+
+    provided_old = payload.old_password or payload.current_password
+    if payload.new_password is not None:
+        if not provided_old:
+            raise ApiError(400, "OLD_PASSWORD_REQUIRED", "Vui lòng nhập mật khẩu hiện tại.")
+        if not verify_password(provided_old, db_user.password_hash):
+            raise ApiError(400, "INVALID_PASSWORD", "Mật khẩu hiện tại không đúng.")
+        db_user.password_hash = hash_password(payload.new_password)
+    elif provided_old is not None:
+        raise ApiError(422, "NEW_PASSWORD_REQUIRED", "Vui lòng nhập mật khẩu mới.")
+
+    db.commit()
+    db.refresh(db_user)
     return success(_user_payload(db_user), get_trace_id(request))

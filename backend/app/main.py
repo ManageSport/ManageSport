@@ -18,7 +18,17 @@ from .config import API_PREFIX, APP_NAME, APP_VERSION
 from .db import init_db
 from .errors import ApiError, api_error_handler, error_body, validation_error_handler
 from .jobs import hold_expiry_loop, no_show_loop
-from .routers import auth, availability, bookings, meta, payments, pos, reports
+from .routers import (
+    auth,
+    availability,
+    bookings,
+    group2_facilities,
+    group3_pricing_vouchers,
+    meta,
+    payments,
+    pos,
+    reports,
+)
 from .seed import seed_if_empty
 from .timeutil import iso, now_vn
 
@@ -109,7 +119,17 @@ async def unhandled_error_handler(request: Request, exc: Exception) -> JSONRespo
     )
 
 
-for router in (auth.router, meta.router, availability.router, bookings.router, payments.router, pos.router, reports.router):
+for router in (
+    auth.router,
+    meta.router,
+    group2_facilities.router,
+    group3_pricing_vouchers.router,
+    availability.router,
+    bookings.router,
+    payments.router,
+    pos.router,
+    reports.router,
+):
     app.include_router(router)
 
 
