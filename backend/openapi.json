@@ -228,6 +228,141 @@
         ]
       }
     },
+    "/api/v1/users": {
+      "get": {
+        "tags": [
+          "Nhóm 1 · Xác thực & Tài khoản"
+        ],
+        "summary": "Danh sách nhân sự / tài khoản (theo quyền và phạm vi cơ sở)",
+        "operationId": "list_users_api_v1_users_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "facility_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lọc theo cơ sở",
+              "title": "Facility Id"
+            },
+            "description": "Lọc theo cơ sở"
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "ADMIN/SUPER_ADMIN/MANAGER/BRANCH_MANAGER/STAFF/CUSTOMER",
+              "title": "Role"
+            },
+            "description": "ADMIN/SUPER_ADMIN/MANAGER/BRANCH_MANAGER/STAFF/CUSTOMER"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "ACTIVE/DISABLED",
+              "title": "Status"
+            },
+            "description": "ACTIVE/DISABLED"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Tìm theo họ tên, SĐT hoặc email",
+              "title": "Search"
+            },
+            "description": "Tìm theo họ tên, SĐT hoặc email"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Trang bắt đầu từ 1",
+              "default": 1,
+              "title": "Page"
+            },
+            "description": "Trang bắt đầu từ 1"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 100,
+              "minimum": 1,
+              "description": "Số bản ghi mỗi trang (tối đa 100)",
+              "default": 20,
+              "title": "Limit"
+            },
+            "description": "Số bản ghi mỗi trang (tối đa 100)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/facilities": {
       "get": {
         "tags": [
@@ -623,6 +758,107 @@
         }
       }
     },
+    "/api/v1/facilities/{facility_id}/court-blocks": {
+      "get": {
+        "tags": [
+          "Group 2 - Facilities & Courts"
+        ],
+        "summary": "Danh sách lịch khóa sân (bảo trì/sự kiện) theo cơ sở",
+        "operationId": "list_court_blocks_api_v1_facilities__facility_id__court_blocks_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "facility_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Facility Id"
+            }
+          },
+          {
+            "name": "court_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lọc theo sân cụ thể",
+              "title": "Court Id"
+            },
+            "description": "Lọc theo sân cụ thể"
+          },
+          {
+            "name": "date_from",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lọc từ ngày (YYYY-MM-DD)",
+              "title": "Date From"
+            },
+            "description": "Lọc từ ngày (YYYY-MM-DD)"
+          },
+          {
+            "name": "date_to",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lọc đến ngày (YYYY-MM-DD)",
+              "title": "Date To"
+            },
+            "description": "Lọc đến ngày (YYYY-MM-DD)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/courts/{court_id}/blocks": {
       "post": {
         "tags": [
@@ -822,21 +1058,85 @@
       }
     },
     "/api/v1/vouchers": {
+      "get": {
+        "tags": [
+          "Group 3 - Pricing & Vouchers"
+        ],
+        "summary": "Danh sách mã giảm giá (toàn hệ thống và theo cơ sở)",
+        "operationId": "list_vouchers_api_v1_vouchers_get",
+        "parameters": [
+          {
+            "name": "facility_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Lọc theo cơ sở (kèm mã toàn hệ thống)",
+              "title": "Facility Id"
+            },
+            "description": "Lọc theo cơ sở (kèm mã toàn hệ thống)"
+          },
+          {
+            "name": "include_inactive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Hiển thị cả mã đã vô hiệu hóa (Manager/Admin)",
+              "default": false,
+              "title": "Include Inactive"
+            },
+            "description": "Hiển thị cả mã đã vô hiệu hóa (Manager/Admin)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "Group 3 - Pricing & Vouchers"
         ],
         "summary": "Tạo mã giảm giá (toàn hệ thống hoặc theo cơ sở)",
         "operationId": "create_voucher_api_v1_vouchers_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/VoucherCreate"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "201": {
@@ -857,12 +1157,52 @@
               }
             }
           }
-        },
+        }
+      }
+    },
+    "/api/v1/vouchers/{voucher_id}": {
+      "delete": {
+        "tags": [
+          "Group 3 - Pricing & Vouchers"
+        ],
+        "summary": "Vô hiệu hóa mềm mã giảm giá (is_active=False)",
+        "operationId": "disable_voucher_api_v1_vouchers__voucher_id__delete",
         "security": [
           {
             "HTTPBearer": []
           }
-        ]
+        ],
+        "parameters": [
+          {
+            "name": "voucher_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Voucher Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/vouchers/validate": {
@@ -1555,6 +1895,68 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CheckOutRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/bookings/{booking_id}/no-show": {
+      "post": {
+        "tags": [
+          "Nhóm 4 · Đặt sân"
+        ],
+        "summary": "Đánh dấu khách không đến (No-show, giữ cọc)",
+        "operationId": "mark_no_show_endpoint_api_v1_bookings__booking_id__no_show_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "booking_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Booking Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CancelRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
               }
             }
           }

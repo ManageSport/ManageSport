@@ -1,14 +1,65 @@
-import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  clearAuthTokens,
+  getFriendlyErrorMessage,
+  hasAuthTokens,
+  isApiError,
+  setOnAuthLost,
+} from '../services/apiClient';
+import {
+  sportHubApi,
+  type ApiAuditLog,
+  type ApiAvailabilityResponse,
+  type ApiBookingDetail,
+  type ApiBookingInvoice,
+  type ApiBookingSummary,
+  type ApiCancelBookingResponse,
+  type ApiConflictStrategy,
+  type ApiCourt,
+  type ApiCourtBlock,
+  type ApiCreatePaymentResponse,
+  type ApiCustomerDebtsReport,
+  type ApiFacility,
+  type ApiOccupancyReport,
+  type ApiPayment,
+  type ApiPaymentProvider,
+  type ApiPosProduct,
+  type ApiPricePreview,
+  type ApiPricingRule,
+  type ApiRevenueReport,
+  type ApiUser,
+  type ApiVoucher,
+  type ApiVoucherValidation,
+  type BookingItemInput,
+  type CreatePosProductPayload,
+  type UpdateCourtPayload,
+  type UpdateFacilityPayload,
+  type UpdatePosProductPayload,
+} from '../services/sportHubApi';
 import type {
   ActivityLog,
+  AvailabilityMap,
   Booking,
   Court,
   CourtPricing,
+  CurrentUserProfile,
+  DemoAccountCredential,
   Facility,
   MaintenanceBlock,
   PendingGuestSelection,
+  PosOrderItem,
   PosProduct,
   PromoCode,
+  RefundStatus,
+  SportType,
   StaffMember,
   StaffRole,
   SystemPolicy,
@@ -17,24 +68,518 @@ import type {
 import { ROLE_CONFIG } from '../config/roleConfig';
 import type { AppTab, RoleConfig } from '../config/roleConfig';
 import {
-  createInitialBookings,
-  createInitialLogs,
-  createInitialMaintenanceBlocks,
-  FACILITIES,
-  INITIAL_COURTS,
-  INITIAL_POS_PRODUCTS,
-  INITIAL_STAFF_MEMBERS,
-  INITIAL_SYSTEM_POLICY,
-  PROMO_CODES,
-} from '../data/mockData';
-import {
-  calculatePriceBreakdown,
+  dateAndSlotToIso,
   formatSlotRange,
   formatVND,
-  getBookingPosTotal,
-  getRefundPolicyEvaluation,
-  isRangeAvailable,
+  getAvailabilityKey,
+  getTodayISO,
+  isoToDateAndSlot,
+  jsWeekdayToBackendWeekday,
+  OPEN_HOUR,
+  slotToTime,
+  timeToSlot,
+  TOTAL_SLOTS,
 } from '../utils/timeAndPrice';
+
+// ---------------------------------------------------------------------------
+// Demo Credentials for 1-Click Role Switcher (Verified Live TiDB Cloud)
+// ---------------------------------------------------------------------------
+
+export const DEMO_ACCOUNTS: Record<Exclude<UserRole, 'GUEST'>, DemoAccountCredential> = {
+  SUPER_ADMIN: {
+    role: 'SUPER_ADMIN',
+    label: 'Nguyễn Quản Trị',
+    phone: '0900000001',
+    password: 'Password@123',
+    description: 'Quản trị hệ thống (TiDB: ADMIN)',
+  },
+  BRANCH_MANAGER: {
+    role: 'BRANCH_MANAGER',
+    label: 'Trần Quản Lý',
+    phone: '0900000002',
+    password: 'Password@123',
+    description: 'Quản lý cơ sở #1 (TiDB: MANAGER)',
+  },
+  STAFF: {
+    role: 'STAFF',
+    label: 'Lê Nhân Viên',
+    phone: '0900000003',
+    password: 'Password@123',
+    description: 'Nhân viên vận hành cơ sở #1 (TiDB: STAFF)',
+  },
+  CUSTOMER: {
+    role: 'CUSTOMER',
+    label: 'Phạm Khách Hàng',
+    phone: '0900000004',
+    password: 'Password@123',
+    description: 'Khách hàng GOLD (TiDB: CUSTOMER)',
+  },
+};
+
+const DEV_WEBHOOK_SECRET =
+  (import.meta.env.VITE_WEBHOOK_SECRET as string | undefined)?.trim() ||
+  'dev-webhook-secret-sports-venue-2026';
+
+const DEFAULT_SYSTEM_POLICY: SystemPolicy = {
+  depositOptions: [30, 50, 100],
+  freeRefundHours: 24,
+  rescheduleMinHours: 6,
+  maxReschedules: 1,
+  holdMinutes: 10,
+};
+
+const SPORT_DEFAULT_SURFACE: Record<SportType, string> = {
+  FOOTBALL: 'Cỏ nhân tạo chuẩn FIFA',
+  BADMINTON: 'Thảm PVC tiêu chuẩn BWF',
+  PICKLEBALL: 'Mặt sân Acrylic chuẩn USAPA',
+  TENNIS: 'Sân cứng Acrylic có mái/đèn',
+};
+
+// ---------------------------------------------------------------------------
+// Role Mapping & Normalization Helpers
+// ---------------------------------------------------------------------------
+
+export function mapBackendRoleToUserRole(backendRole?: string | null): UserRole {
+  const upper = (backendRole || '').trim().toUpperCase();
+  if (upper === 'ADMIN' || upper === 'SUPER_ADMIN') return 'SUPER_ADMIN';
+  if (upper === 'MANAGER' || upper === 'BRANCH_MANAGER') return 'BRANCH_MANAGER';
+  if (upper === 'STAFF') return 'STAFF';
+  if (upper === 'CUSTOMER') return 'CUSTOMER';
+  return 'GUEST';
+}
+
+function parseHourFromHHMM(hhmm: string | undefined, fallback: number): number {
+  if (!hhmm) return fallback;
+  const h = Number(hhmm.split(':')[0]);
+  return Number.isFinite(h) ? h : fallback;
+}
+
+function deriveShortName(name: string): string {
+  const cleaned = name
+    .replace(/^SportHub\s*[-–—]?\s*/i, '')
+    .replace(/^Cụm sân\s*/i, '')
+    .trim();
+  if (!cleaned) return name;
+  return cleaned.length > 26 ? `${cleaned.slice(0, 26).trim()}…` : cleaned;
+}
+
+function deriveDistrict(address: string): string {
+  const parts = address
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    return parts[parts.length - 2];
+  }
+  return parts[0] || 'TP.HCM';
+}
+
+function normalizeUser(u: ApiUser): CurrentUserProfile {
+  return {
+    userId: u.user_id,
+    fullName: u.full_name,
+    phone: u.phone,
+    email: u.email,
+    role: mapBackendRoleToUserRole(u.role),
+    backendRole: u.role,
+    membershipTier: u.membership_tier,
+    facilityId: u.facility_id != null ? String(u.facility_id) : null,
+    status: u.status,
+  };
+}
+
+function normalizeFacility(f: ApiFacility): Facility {
+  return {
+    id: String(f.facility_id),
+    facilityId: f.facility_id,
+    name: f.name,
+    shortName: deriveShortName(f.name),
+    address: f.address,
+    district: deriveDistrict(f.address),
+    openHour: parseHourFromHHMM(f.open_time, OPEN_HOUR),
+    closeHour: parseHourFromHHMM(f.close_time, 23),
+    rating: 4.8,
+    openTime: f.open_time,
+    closeTime: f.close_time,
+    slotStepMinutes: f.slot_step_minutes,
+    depositRate: f.deposit_rate,
+    amenities: f.amenities,
+    status: f.status ?? 'ACTIVE',
+    timezone: f.timezone,
+  };
+}
+
+function deriveCourtPricing(court: ApiCourt, facilityRules: ApiPricingRule[]): CourtPricing {
+  const activeRules = facilityRules.filter(
+    (r) =>
+      r.sport_type === court.sport_type &&
+      r.is_active !== false &&
+      (r.court_id === court.court_id || r.court_id === null)
+  );
+
+  // Prefer court-specific rules if present; otherwise sport-level rules
+  const courtSpecific = activeRules.filter((r) => r.court_id === court.court_id);
+  const pool = courtSpecific.length > 0 ? courtSpecific : activeRules;
+  const weekdayPool = pool.filter((r) => r.day_type === 'WEEKDAY');
+  const effective = weekdayPool.length > 0 ? weekdayPool : pool;
+
+  if (effective.length === 0) {
+    return {
+      normalRatePerHour: 150000,
+      peakRatePerHour: 220000,
+      lightingSurchargePerHour: 30000,
+    };
+  }
+
+  const normalCandidates = effective.filter((r) => r.start_time < '17:00');
+  const peakCandidates = effective.filter((r) => r.start_time >= '17:00' && r.start_time < '21:00');
+
+  const normalRule =
+    normalCandidates.sort((a, b) => b.priority - a.priority || a.price_per_hour - b.price_per_hour)[0] ??
+    effective.slice().sort((a, b) => a.price_per_hour - b.price_per_hour)[0];
+
+  const peakRule =
+    peakCandidates.sort((a, b) => b.priority - a.priority || b.price_per_hour - a.price_per_hour)[0] ??
+    effective.slice().sort((a, b) => b.price_per_hour - a.price_per_hour)[0];
+
+  const maxLighting = effective.reduce(
+    (max, r) => Math.max(max, r.lighting_fee_per_hour || 0),
+    0
+  );
+
+  return {
+    normalRatePerHour: normalRule?.price_per_hour ?? 150000,
+    peakRatePerHour: peakRule?.price_per_hour ?? normalRule?.price_per_hour ?? 220000,
+    lightingSurchargePerHour: maxLighting,
+  };
+}
+
+function normalizeCourt(
+  c: ApiCourt,
+  facilityId: number,
+  facilityRules: ApiPricingRule[]
+): Court {
+  const parentIds = c.parent_court_ids?.map(String);
+  const childIds = c.child_court_ids?.length ? c.child_court_ids.map(String) : undefined;
+  return {
+    id: String(c.court_id),
+    courtId: c.court_id,
+    facilityId: String(c.facility_id ?? facilityId),
+    name: c.name,
+    sport: c.sport_type,
+    surfaceLabel: c.is_composite
+      ? 'Sân ghép liên thông'
+      : SPORT_DEFAULT_SURFACE[c.sport_type] || 'Tiêu chuẩn thi đấu',
+    isComposite: c.is_composite,
+    status: c.status,
+    parentCourtId: parentIds?.[0],
+    parentCourtIds: parentIds,
+    childCourtIds: childIds,
+    pricing: deriveCourtPricing(c, facilityRules),
+  };
+}
+
+function normalizePosProduct(p: ApiPosProduct): PosProduct {
+  return {
+    id: String(p.product_id),
+    productId: p.product_id,
+    facilityId: String(p.facility_id),
+    name: p.name,
+    category: p.category,
+    price: p.unit_price,
+    stock: p.stock_quantity,
+    unit: p.unit,
+    isActive: p.is_active,
+  };
+}
+
+function normalizeVoucher(v: ApiVoucher): PromoCode {
+  return {
+    voucherId: v.voucher_id,
+    code: v.code,
+    description: v.name,
+    type: v.discount_type,
+    value: v.discount_value,
+    minAmount: v.min_order_value > 0 ? v.min_order_value : undefined,
+    maxDiscount: v.max_discount,
+    usageLimit: v.usage_limit,
+    usedCount: v.used_count,
+    validFrom: v.valid_from,
+    validTo: v.valid_to,
+    isActive: v.is_active,
+    facilityId: v.facility_id != null ? String(v.facility_id) : undefined,
+  };
+}
+
+function normalizeCourtBlock(b: ApiCourtBlock, openHour = OPEN_HOUR): MaintenanceBlock {
+  const start = isoToDateAndSlot(b.start_at, openHour);
+  const end = isoToDateAndSlot(b.end_at, openHour);
+  const sameDay = start.date === end.date;
+  const rawCount = sameDay ? end.slot - start.slot : TOTAL_SLOTS - start.slot;
+  const slotCount = Math.max(1, rawCount);
+  const lowerReason = (b.reason || '').toLowerCase();
+  const isEvent =
+    lowerReason.startsWith('[sự kiện]') ||
+    lowerReason.includes('sự kiện') ||
+    lowerReason.includes('giải đấu');
+
+  return {
+    id: String(b.block_id),
+    blockId: b.block_id,
+    facilityId: String(b.facility_id ?? ''),
+    courtId: String(b.court_id),
+    courtName: b.court_name,
+    date: start.date,
+    startSlot: start.slot,
+    slotCount,
+    startAt: b.start_at,
+    endAt: b.end_at,
+    reason: b.reason.replace(/^\[Sự kiện\]\s*/i, ''),
+    type: isEvent ? 'EVENT' : 'MAINTENANCE',
+  };
+}
+
+function parseWalkInNote(note: string | null | undefined): { name?: string; phone?: string } {
+  if (!note) return {};
+  const match = note.match(/Khách:\s*([^|(]+?)(?:\s*\(([^)]+)\))?(?:\s*\||$)/i);
+  if (!match) return {};
+  return {
+    name: match[1]?.trim() || undefined,
+    phone: match[2]?.trim() || undefined,
+  };
+}
+
+function isBookingDetail(b: ApiBookingSummary | ApiBookingDetail): b is ApiBookingDetail {
+  return 'services' in b && Array.isArray((b as ApiBookingDetail).services);
+}
+
+function normalizeBooking(
+  b: ApiBookingSummary | ApiBookingDetail,
+  opts: {
+    currentUser: CurrentUserProfile | null;
+    usersById: Map<number, ApiUser>;
+    productsById: Map<number, PosProduct>;
+    facilitiesById: Map<number, Facility>;
+    existing?: Booking;
+  }
+): Booking {
+  const facility = opts.facilitiesById.get(b.facility_id);
+  const openHour = facility?.openHour ?? OPEN_HOUR;
+  const detailSlots = isBookingDetail(b) ? b.slots : undefined;
+  const firstSlot = b.first_slot ?? detailSlots?.[0] ?? null;
+
+  const startSlot = firstSlot ? timeToSlot(firstSlot.start_time, openHour) : 0;
+  const endSlot = firstSlot ? timeToSlot(firstSlot.end_time, openHour) : startSlot + 2;
+  const slotCount = Math.max(1, endSlot - startSlot);
+
+  const matchedUser = b.customer_id != null ? opts.usersById.get(b.customer_id) : undefined;
+  const noteParsed = parseWalkInNote(b.note);
+  const isCurrentCustomer =
+    opts.currentUser != null &&
+    b.customer_id != null &&
+    b.customer_id === opts.currentUser.userId;
+
+  const customerName =
+    matchedUser?.full_name ||
+    (isCurrentCustomer ? opts.currentUser?.fullName : undefined) ||
+    noteParsed.name ||
+    opts.existing?.customerName ||
+    (b.source === 'WALK_IN'
+      ? 'Khách vãng lai'
+      : b.customer_id != null
+        ? `Khách hàng #${b.customer_id}`
+        : 'Khách tại quầy');
+
+  const customerPhone =
+    matchedUser?.phone ||
+    (isCurrentCustomer ? opts.currentUser?.phone : undefined) ||
+    noteParsed.phone ||
+    opts.existing?.customerPhone ||
+    (b.source === 'WALK_IN' ? 'Tại quầy' : '—');
+
+  const lightingFee = detailSlots
+    ? detailSlots.reduce(
+        (sum, sl) =>
+          sum + (sl.price_breakdown || []).reduce((s2, seg) => s2 + (seg.lighting_fee || 0), 0),
+        0
+      )
+    : (opts.existing?.lightingFee ?? 0);
+
+  const courtPrice = Math.max(0, b.court_subtotal - lightingFee);
+  const totalCourtAmount = Math.max(0, b.court_subtotal - b.discount_amount);
+
+  const posItems: PosOrderItem[] = isBookingDetail(b)
+    ? b.services.map((s) => {
+        const prod = s.product_id != null ? opts.productsById.get(s.product_id) : undefined;
+        return {
+          serviceItemId: s.item_id,
+          productId: s.product_id != null ? String(s.product_id) : `svc-${s.item_id}`,
+          name: s.name,
+          category: prod?.category ?? 'DRINK',
+          unitPrice: s.unit_price,
+          quantity: s.quantity,
+          lineTotal: s.line_total,
+        };
+      })
+    : (opts.existing?.posItems ?? []);
+
+  let refundStatus: RefundStatus = 'NONE';
+  if (b.payment_status === 'REFUND_PENDING') {
+    refundStatus = 'PENDING_REFUND';
+  } else if (b.payment_status === 'REFUNDED') {
+    refundStatus = 'REFUNDED';
+  } else if (
+    (b.booking_status === 'CANCELLED' || b.booking_status === 'NO_SHOW') &&
+    b.paid_amount > 0 &&
+    b.refunded_amount === 0
+  ) {
+    refundStatus = 'FORFEITED';
+  }
+
+  const refundAmount =
+    b.payment_status === 'REFUND_PENDING'
+      ? Math.max(0, b.paid_amount - b.refunded_amount)
+      : b.refunded_amount;
+
+  const depositPercent =
+    b.grand_total > 0 ? Math.round((b.deposit_required / b.grand_total) * 100) : 0;
+
+  return {
+    id: String(b.booking_id),
+    bookingId: b.booking_id,
+    code: b.booking_code,
+    bookingCode: b.booking_code,
+    facilityId: String(b.facility_id),
+    courtId: firstSlot ? String(firstSlot.court_id) : (opts.existing?.courtId ?? ''),
+    courtName: firstSlot?.court_name ?? opts.existing?.courtName,
+    date: firstSlot?.date ?? opts.existing?.date ?? getTodayISO(),
+    startSlot,
+    slotCount,
+    startTime: firstSlot?.start_time,
+    endTime: firstSlot?.end_time,
+    customerId: b.customer_id,
+    customerName,
+    customerPhone,
+    source: b.source,
+    isWalkIn: b.source === 'WALK_IN',
+    isMine: isCurrentCustomer,
+    isRecurring: Boolean(b.recurring_group_id),
+    recurringGroupId: b.recurring_group_id ?? undefined,
+    status: b.booking_status,
+    paymentStatus: b.payment_status,
+    holdExpiresAt: b.hold_expires_at ? Date.parse(b.hold_expires_at) : undefined,
+    courtPrice,
+    lightingFee,
+    discountAmount: b.discount_amount,
+    promoCode: b.voucher_code ?? undefined,
+    totalCourtAmount,
+    serviceSubtotal: b.service_subtotal,
+    grandTotal: b.grand_total,
+    depositPercent,
+    depositRequired: b.deposit_required,
+    depositPaid: b.paid_amount,
+    paidAmount: b.paid_amount,
+    refundedAmount: b.refunded_amount,
+    remainingAmount: b.remaining_amount,
+    posItems,
+    refundStatus,
+    refundAmount,
+    createdAt: b.created_at ? Date.parse(b.created_at) : Date.now(),
+    checkedInAt: b.checked_in_at ? Date.parse(b.checked_in_at) : undefined,
+    completedAt: b.checked_out_at ? Date.parse(b.checked_out_at) : undefined,
+    rescheduleCount: opts.existing?.rescheduleCount ?? 0,
+    notes: b.note ?? undefined,
+  };
+}
+
+function normalizeAuditLog(a: ApiAuditLog, usersById: Map<number, ApiUser>): ActivityLog {
+  const actorUser = a.actor_id != null ? usersById.get(a.actor_id) : undefined;
+  const mappedRole = mapBackendRoleToUserRole(a.actor_role);
+  const actionUpper = (a.action || '').toUpperCase();
+  const entityUpper = (a.entity_type || '').toUpperCase();
+
+  let category: ActivityLog['category'] = 'STAFF';
+  if (actionUpper.includes('REFUND')) category = 'REFUND';
+  else if (actionUpper.includes('POS') || entityUpper.includes('POS')) category = 'POS';
+  else if (entityUpper === 'BOOKING' || actionUpper.includes('BOOKING') || actionUpper.includes('PAYMENT')) {
+    category = 'BOOKING';
+  } else if (entityUpper === 'FACILITY') {
+    category = 'SYSTEM';
+  } else if (
+    entityUpper === 'COURT' ||
+    entityUpper === 'COURT_BLOCK' ||
+    entityUpper === 'PRICING_RULE' ||
+    entityUpper === 'VOUCHER'
+  ) {
+    category = 'MANAGER';
+  }
+
+  let detail = `${a.entity_type}${a.entity_id != null ? ` #${a.entity_id}` : ''}`;
+  if (a.after && typeof a.after === 'object') {
+    const rec = a.after as Record<string, unknown>;
+    const summaryBits: string[] = [];
+    if (rec.booking_code) summaryBits.push(String(rec.booking_code));
+    if (rec.booking_status) summaryBits.push(`trạng thái ${String(rec.booking_status)}`);
+    if (rec.code) summaryBits.push(`mã ${String(rec.code)}`);
+    if (rec.name) summaryBits.push(String(rec.name));
+    if (typeof rec.amount === 'number') summaryBits.push(formatVND(rec.amount));
+    if (typeof rec.grand_total === 'number') summaryBits.push(`tổng ${formatVND(rec.grand_total)}`);
+    if (rec.reason) summaryBits.push(String(rec.reason));
+    if (summaryBits.length > 0) {
+      detail = `${detail} — ${summaryBits.join(' • ')}`;
+    }
+  }
+
+  return {
+    id: String(a.audit_id),
+    auditId: a.audit_id,
+    timestamp: a.created_at ? Date.parse(a.created_at) : Date.now(),
+    role: mappedRole,
+    actor: actorUser
+      ? `${actorUser.full_name} (${actorUser.role})`
+      : a.actor_role || 'SYSTEM',
+    action: a.action,
+    detail,
+    category,
+    facilityId: a.facility_id != null ? String(a.facility_id) : undefined,
+    entityType: a.entity_type,
+    entityId: a.entity_id,
+  };
+}
+
+function normalizeStaffMember(u: ApiUser): StaffMember | null {
+  const mapped = mapBackendRoleToUserRole(u.role);
+  if (mapped !== 'STAFF' && mapped !== 'BRANCH_MANAGER' && mapped !== 'SUPER_ADMIN') {
+    return null;
+  }
+  return {
+    id: String(u.user_id),
+    userId: u.user_id,
+    name: u.full_name,
+    email: u.email || `${u.phone}@sporthub.vn`,
+    phone: u.phone,
+    role: mapped as StaffRole,
+    facilityId: u.facility_id != null ? String(u.facility_id) : undefined,
+    shiftLabel:
+      mapped === 'STAFF'
+        ? 'Ca trực quầy'
+        : mapped === 'BRANCH_MANAGER'
+          ? 'Quản lý cơ sở'
+          : 'Toàn hệ thống',
+    active: u.status === 'ACTIVE',
+    status: u.status,
+  };
+}
+
+function parseNumericId(id: string | number | undefined | null): number | null {
+  if (id === undefined || id === null) return null;
+  const num = Number(id);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+// ---------------------------------------------------------------------------
+// Context Interfaces
+// ---------------------------------------------------------------------------
 
 export interface ToastMessage {
   id: string;
@@ -46,13 +591,23 @@ export interface ToastMessage {
 export interface CustomerProfile {
   name: string;
   phone: string;
+  email?: string | null;
+  membershipTier?: string;
+}
+
+export interface ActionResult<T = undefined> {
+  ok: boolean;
+  data?: T;
+  error?: string;
 }
 
 export interface SportHubContextValue {
-  // RBAC & Navigation
+  // RBAC, Auth & Navigation
   role: UserRole;
   roleConfig: RoleConfig;
-  setRole: (role: UserRole) => void;
+  currentUser: CurrentUserProfile | null;
+  demoAccounts: typeof DEMO_ACCOUNTS;
+  setRole: (role: UserRole) => Promise<void>;
   activeTab: AppTab;
   setActiveTab: (tab: AppTab) => void;
   assignedFacilityId: string;
@@ -60,16 +615,36 @@ export interface SportHubContextValue {
   adminFacilityFilter: 'ALL' | string;
   setAdminFacilityFilter: (filter: 'ALL' | string) => void;
 
-  // Guest / Customer auth simulation
+  // Loading & Live API Sync Status
+  isLoading: boolean;
+  isSyncing: boolean;
+  apiError: string | null;
+  refreshAllData: () => Promise<void>;
+  availabilityMap: AvailabilityMap;
+  fetchAvailabilityForDate: (
+    facilityId: string,
+    date: string,
+    sportType?: SportType
+  ) => Promise<ApiAvailabilityResponse | null>;
+
+  // Auth Actions
   customerProfile: CustomerProfile;
   pendingGuestSelection: PendingGuestSelection | null;
   setPendingGuestSelection: (selection: PendingGuestSelection | null) => void;
-  loginAsCustomer: (name?: string, phone?: string) => void;
-  logoutToGuest: () => void;
+  loginWithCredentials: (phone: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  registerCustomer: (params: {
+    fullName: string;
+    phone: string;
+    email?: string;
+    password: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  loginAsCustomer: (name?: string, phone?: string) => Promise<{ ok: boolean; error?: string }>;
+  logoutToGuest: () => Promise<void>;
 
-  // Core data
+  // Core Data (Hydrated from FastAPI / TiDB Cloud)
   facilities: Facility[];
   courts: Court[];
+  pricingRules: ApiPricingRule[];
   bookings: Booking[];
   maintenanceBlocks: MaintenanceBlock[];
   posProducts: PosProduct[];
@@ -81,7 +656,32 @@ export interface SportHubContextValue {
   pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
   dismissToast: (id: string) => void;
 
-  // Customer actions
+  // Live Manager Reports
+  revenueReport: ApiRevenueReport | null;
+  occupancyReport: ApiOccupancyReport | null;
+  customerDebts: ApiCustomerDebtsReport | null;
+  refreshReports: (params?: {
+    facilityId?: string | 'ALL';
+    dateFrom?: string;
+    dateTo?: string;
+    groupBy?: 'day' | 'month';
+  }) => Promise<void>;
+
+  // Pricing & Voucher Verification
+  previewBookingPrice: (params: {
+    facilityId: string;
+    items: BookingItemInput[];
+    voucherCode?: string | null;
+    source?: 'ONLINE' | 'WALK_IN';
+  }) => Promise<ApiPricePreview | null>;
+  validateVoucherCode: (params: {
+    code: string;
+    facilityId: string;
+    subtotal?: number;
+    items?: BookingItemInput[];
+  }) => Promise<{ ok: boolean; data?: ApiVoucherValidation; error?: string }>;
+
+  // Customer & Booking Payment Actions
   createHoldBookings: (params: {
     courtId: string;
     dates: string[];
@@ -92,19 +692,35 @@ export interface SportHubContextValue {
     promo?: PromoCode | null;
     depositPercent: number;
     isRecurring?: boolean;
-  }) => Booking[];
-  confirmHoldBookings: (bookingIds: string[]) => void;
-  releaseHoldBookings: (bookingIds: string[]) => void;
-  cancelBooking: (bookingId: string) => void;
+    conflictStrategy?: ApiConflictStrategy;
+  }) => Promise<Booking[]>;
+  initiateBookingPayment: (
+    bookingId: string,
+    provider?: ApiPaymentProvider,
+    options?: { transactionType?: 'DEPOSIT' | 'FINAL'; amount?: number; note?: string }
+  ) => Promise<ApiCreatePaymentResponse | null>;
+  pollPaymentStatus: (paymentId: number) => Promise<ApiPayment | null>;
+  confirmHoldBookings: (
+    bookingIds: string[],
+    paymentInfo?: { provider?: ApiPaymentProvider; amount?: number }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  releaseHoldBookings: (bookingIds: string[]) => Promise<void>;
+  cancelBooking: (
+    bookingId: string,
+    reason?: string
+  ) => Promise<{ ok: boolean; data?: ApiCancelBookingResponse; error?: string }>;
   rescheduleBooking: (
     bookingId: string,
     newCourtId: string,
     newDate: string,
     newStartSlot: number,
-    newSlotCount: number
-  ) => { ok: boolean; error?: string };
+    newSlotCount: number,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  fetchBookingDetail: (bookingId: string) => Promise<Booking | null>;
+  fetchBookingInvoice: (bookingId: string) => Promise<ApiBookingInvoice | null>;
 
-  // Staff actions
+  // Staff Actions
   createWalkInBooking: (params: {
     courtId: string;
     date: string;
@@ -113,24 +729,63 @@ export interface SportHubContextValue {
     customerName: string;
     customerPhone: string;
     autoCheckIn: boolean;
-  }) => { ok: boolean; booking?: Booking; error?: string };
-  checkInBooking: (bookingId: string) => void;
-  markNoShow: (bookingId: string) => void;
-  moveBookingCourt: (bookingId: string, targetCourtId: string) => { ok: boolean; error?: string };
-  extendBooking: (bookingId: string, extraSlots: number) => { ok: boolean; error?: string };
-  addPosItem: (bookingId: string, productId: string) => void;
-  removePosItem: (bookingId: string, productId: string) => void;
-  checkoutBooking: (bookingId: string) => void;
+    customerId?: number;
+  }) => Promise<{ ok: boolean; booking?: Booking; error?: string }>;
+  checkInBooking: (bookingId: string) => Promise<{ ok: boolean; error?: string }>;
+  markNoShow: (bookingId: string, reason?: string) => Promise<{ ok: boolean; error?: string }>;
+  moveBookingCourt: (
+    bookingId: string,
+    targetCourtId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  extendBooking: (
+    bookingId: string,
+    extraSlots: number
+  ) => Promise<{ ok: boolean; error?: string }>;
+  addPosItem: (
+    bookingId: string,
+    productId: string,
+    quantity?: number
+  ) => Promise<{ ok: boolean; error?: string }>;
+  removePosItem: (
+    bookingId: string,
+    productIdOrItemId: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  checkoutBooking: (
+    bookingId: string,
+    paymentMethod?: ApiPaymentProvider,
+    note?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
 
-  // Manager & Super Admin actions
-  updateCourtPricing: (courtId: string, pricing: CourtPricing) => void;
-  addMaintenanceBlock: (block: Omit<MaintenanceBlock, 'id'>) => void;
-  removeMaintenanceBlock: (id: string) => void;
-  markRefundProcessed: (bookingId: string) => void;
-  addFacility: (facility: Omit<Facility, 'id'>) => Facility;
-  addCourt: (court: Omit<Court, 'id'>) => Court;
-  addPromoCode: (promo: PromoCode) => { ok: boolean; error?: string };
-  removePromoCode: (code: string) => void;
+  // Manager & Super Admin Actions
+  updateCourtPricing: (
+    courtId: string,
+    pricing: CourtPricing
+  ) => Promise<{ ok: boolean; error?: string }>;
+  addMaintenanceBlock: (
+    block: Omit<MaintenanceBlock, 'id'>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  removeMaintenanceBlock: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  markRefundProcessed: (
+    bookingId: string,
+    options?: { amount?: number; reason?: string; provider?: ApiPaymentProvider }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  addFacility: (facility: Omit<Facility, 'id'>) => Promise<Facility | null>;
+  updateFacility: (
+    facilityId: string,
+    payload: UpdateFacilityPayload
+  ) => Promise<Facility | null>;
+  addCourt: (court: Omit<Court, 'id'>) => Promise<Court | null>;
+  updateCourt: (courtId: string, payload: UpdateCourtPayload) => Promise<Court | null>;
+  addPromoCode: (promo: PromoCode) => Promise<{ ok: boolean; error?: string }>;
+  removePromoCode: (codeOrVoucherId: string) => Promise<{ ok: boolean; error?: string }>;
+  createPosProduct: (
+    facilityId: string,
+    payload: CreatePosProductPayload
+  ) => Promise<PosProduct | null>;
+  updatePosProduct: (
+    productId: string,
+    payload: UpdatePosProductPayload
+  ) => Promise<PosProduct | null>;
   addStaffMember: (member: Omit<StaffMember, 'id'>) => StaffMember;
   toggleStaffActive: (staffId: string) => void;
   updateStaffRole: (staffId: string, newRole: StaffRole, facilityId?: string) => void;
@@ -139,59 +794,725 @@ export interface SportHubContextValue {
 
 const SportHubContext = createContext<SportHubContextValue | null>(null);
 
-let codeCounter = 15;
-
-function nextBookingCode(): string {
-  const num = String(codeCounter++).padStart(2, '0');
-  return `SH-2612-${num}`;
-}
+// ---------------------------------------------------------------------------
+// Provider Implementation
+// ---------------------------------------------------------------------------
 
 export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [role, setRoleState] = useState<UserRole>('CUSTOMER');
-  const [activeTab, setActiveTabState] = useState<AppTab>(ROLE_CONFIG.CUSTOMER.defaultTab);
-  const [assignedFacilityId, setAssignedFacilityIdState] = useState<string>('fac-1');
+  const [role, setRoleState] = useState<UserRole>('GUEST');
+  const [currentUser, setCurrentUser] = useState<CurrentUserProfile | null>(null);
+  const [activeTab, setActiveTabState] = useState<AppTab>(ROLE_CONFIG.GUEST.defaultTab);
+  const [assignedFacilityId, setAssignedFacilityIdState] = useState<string>('1');
   const [adminFacilityFilterState, setAdminFacilityFilterState] = useState<'ALL' | string>('ALL');
 
   const [customerProfile, setCustomerProfile] = useState<CustomerProfile>({
-    name: 'Nguyễn Minh Quân',
-    phone: '0912 345 678',
+    name: 'Khách vãng lai',
+    phone: '',
   });
   const [pendingGuestSelection, setPendingGuestSelection] =
     useState<PendingGuestSelection | null>(null);
 
-  const [facilities, setFacilities] = useState<Facility[]>(FACILITIES);
-  const [courts, setCourts] = useState<Court[]>(INITIAL_COURTS);
-  const [bookings, setBookings] = useState<Booking[]>(() => createInitialBookings());
-  const [maintenanceBlocks, setMaintenanceBlocks] = useState<MaintenanceBlock[]>(() =>
-    createInitialMaintenanceBlocks()
-  );
-  const [posProducts, setPosProducts] = useState<PosProduct[]>(INITIAL_POS_PRODUCTS);
-  const [promoCodes, setPromoCodes] = useState<PromoCode[]>(PROMO_CODES);
-  const [staffMembers, setStaffMembers] = useState<StaffMember[]>(INITIAL_STAFF_MEMBERS);
-  const [systemPolicy, setSystemPolicy] = useState<SystemPolicy>(INITIAL_SYSTEM_POLICY);
-  const [logs, setLogs] = useState<ActivityLog[]>(() => createInitialLogs());
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  const [facilities, setFacilities] = useState<Facility[]>([]);
+  const [courts, setCourts] = useState<Court[]>([]);
+  const [pricingRules, setPricingRules] = useState<ApiPricingRule[]>([]);
+  const [bookings, setBookings] = useState<Booking[]>([]);
+  const [maintenanceBlocks, setMaintenanceBlocks] = useState<MaintenanceBlock[]>([]);
+  const [posProducts, setPosProducts] = useState<PosProduct[]>([]);
+  const [promoCodes, setPromoCodes] = useState<PromoCode[]>([]);
+  const [staffMembers, setStaffMembers] = useState<StaffMember[]>([]);
+  const [systemPolicy, setSystemPolicy] = useState<SystemPolicy>(DEFAULT_SYSTEM_POLICY);
+  const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  const [availabilityMap, setAvailabilityMap] = useState<AvailabilityMap>({});
+  const [revenueReport, setRevenueReport] = useState<ApiRevenueReport | null>(null);
+  const [occupancyReport, setOccupancyReport] = useState<ApiOccupancyReport | null>(null);
+  const [customerDebts, setCustomerDebts] = useState<ApiCustomerDebtsReport | null>(null);
+
+  // Refs for stable access inside async loaders without stale closures
+  const usersCacheRef = useRef<Map<number, ApiUser>>(new Map());
+  const facilitiesRef = useRef<Facility[]>([]);
+  const posProductsRef = useRef<PosProduct[]>([]);
+  const bookingsRef = useRef<Booking[]>([]);
+  const availabilityKeysRef = useRef<Set<string>>(new Set());
+  const currentUserRef = useRef<CurrentUserProfile | null>(null);
+
+  useEffect(() => {
+    facilitiesRef.current = facilities;
+    posProductsRef.current = posProducts;
+    bookingsRef.current = bookings;
+    currentUserRef.current = currentUser;
+  }, [facilities, posProducts, bookings, currentUser]);
+
   const roleConfig = ROLE_CONFIG[role];
-
-  const isSingleFacilityRole =
-    role === 'STAFF' || role === 'BRANCH_MANAGER';
-
+  const isSingleFacilityRole = role === 'STAFF' || role === 'BRANCH_MANAGER';
   const adminFacilityFilter: 'ALL' | string = isSingleFacilityRole
     ? assignedFacilityId
     : adminFacilityFilterState;
 
-  const setRole = useCallback(
-    (nextRole: UserRole) => {
-      setRoleState(nextRole);
-      setActiveTabState(ROLE_CONFIG[nextRole].defaultTab);
-      if (nextRole === 'STAFF' || nextRole === 'BRANCH_MANAGER') {
-        setAdminFacilityFilterState(assignedFacilityId);
-      } else if (nextRole === 'SUPER_ADMIN') {
-        setAdminFacilityFilterState('ALL');
+  // ---------------------------------------------------------------------------
+  // Toasts & Error Formatting
+  // ---------------------------------------------------------------------------
+
+  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const reportApiError = useCallback(
+    (error: unknown, title: string, silent = false): string => {
+      let message = 'Đã xảy ra lỗi khi kết nối máy chủ.';
+      let toastType: ToastMessage['type'] = 'error';
+
+      if (isApiError(error)) {
+        message = getFriendlyErrorMessage(
+          error.status,
+          error.code,
+          error.rawMessage ?? error.message
+        );
+        if (error.status === 409 || error.status === 422 || error.status === 429) {
+          toastType = 'warning';
+        }
+      } else if (error instanceof Error && error.message) {
+        message = error.message;
+      }
+
+      if (!silent) {
+        pushToast({ type: toastType, title, description: message });
+      }
+      return message;
+    },
+    [pushToast]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Internal Data Hydrators (Real FastAPI + TiDB Cloud)
+  // ---------------------------------------------------------------------------
+
+  const fetchAvailabilityForDate = useCallback(
+    async (
+      facilityId: string,
+      date: string,
+      sportType?: SportType
+    ): Promise<ApiAvailabilityResponse | null> => {
+      const fid = parseNumericId(facilityId);
+      if (!fid || !date) return null;
+      try {
+        // Fetch full facility availability (all sports) so switching sport filters is instant
+        const res = await sportHubApi.getAvailability(fid, {
+          date,
+          ...(sportType ? { sport_type: sportType } : {}),
+        });
+        const key = getAvailabilityKey(String(fid), date);
+        availabilityKeysRef.current.add(key);
+        setAvailabilityMap((prev) => {
+          // If sportType filter was passed, merge courts into existing response for that key
+          if (sportType && prev[key]) {
+            const existingCourts = prev[key].courts.filter((c) => c.sport_type !== sportType);
+            return {
+              ...prev,
+              [key]: {
+                ...res,
+                courts: [...existingCourts, ...res.courts].sort((a, b) => a.court_id - b.court_id),
+              },
+            };
+          }
+          return { ...prev, [key]: res };
+        });
+        return res;
+      } catch (error) {
+        reportApiError(error, 'Không thể tải lịch trống', true);
+        return null;
       }
     },
-    [assignedFacilityId]
+    [reportApiError]
+  );
+
+  const refreshTrackedAvailability = useCallback(
+    async (extraTargets?: Array<{ facilityId: string; date: string }>) => {
+      const keys = new Set<string>(availabilityKeysRef.current);
+      if (extraTargets) {
+        for (const t of extraTargets) {
+          if (t.facilityId && t.date) {
+            keys.add(getAvailabilityKey(t.facilityId, t.date));
+          }
+        }
+      }
+      if (keys.size === 0 && facilitiesRef.current.length > 0) {
+        keys.add(getAvailabilityKey(facilitiesRef.current[0].id, getTodayISO()));
+      }
+      await Promise.allSettled(
+        Array.from(keys).map((key) => {
+          const [fid, date] = key.split(':');
+          return fetchAvailabilityForDate(fid, date);
+        })
+      );
+    },
+    [fetchAvailabilityForDate]
+  );
+
+  const loadPublicCatalog = useCallback(async (): Promise<{
+    facilities: Facility[];
+    courts: Court[];
+    pricingRules: ApiPricingRule[];
+    posProducts: PosProduct[];
+    promoCodes: PromoCode[];
+  }> => {
+    const [rawFacilities, rawVouchers] = await Promise.all([
+      sportHubApi.listFacilities(),
+      sportHubApi.listVouchers().catch(() => [] as ApiVoucher[]),
+    ]);
+
+    const normalizedFacilities = rawFacilities.map(normalizeFacility);
+    const allCourts: Court[] = [];
+    const allRules: ApiPricingRule[] = [];
+    const allProducts: PosProduct[] = [];
+
+    await Promise.all(
+      rawFacilities.map(async (f) => {
+        const [fCourts, fRules, fPos] = await Promise.all([
+          sportHubApi.listCourts(f.facility_id).catch(() => [] as ApiCourt[]),
+          sportHubApi.listPricingRules(f.facility_id).catch(() => [] as ApiPricingRule[]),
+          sportHubApi
+            .listPosProducts(f.facility_id)
+            .then((r) => r.products)
+            .catch(() => [] as ApiPosProduct[]),
+        ]);
+        const rulesWithFac = fRules.map((r) => ({ ...r, facility_id: r.facility_id ?? f.facility_id }));
+        allRules.push(...rulesWithFac);
+        allCourts.push(...fCourts.map((c) => normalizeCourt(c, f.facility_id, rulesWithFac)));
+        allProducts.push(...fPos.map(normalizePosProduct));
+      })
+    );
+
+    const normalizedVouchers = rawVouchers.map(normalizeVoucher);
+
+    setFacilities(normalizedFacilities);
+    setPricingRules(allRules);
+    setCourts(allCourts);
+    setPosProducts(allProducts);
+    setPromoCodes(normalizedVouchers);
+
+    facilitiesRef.current = normalizedFacilities;
+    posProductsRef.current = allProducts;
+
+    return {
+      facilities: normalizedFacilities,
+      courts: allCourts,
+      pricingRules: allRules,
+      posProducts: allProducts,
+      promoCodes: normalizedVouchers,
+    };
+  }, []);
+
+  const hydrateBookingsList = useCallback(
+    async (
+      userProfile: CurrentUserProfile,
+      scopeFacilityId?: number | null
+    ): Promise<Booking[]> => {
+      const params: { facility_id?: number; limit: number } = { limit: 100 };
+      if (
+        (userProfile.role === 'STAFF' || userProfile.role === 'BRANCH_MANAGER') &&
+        scopeFacilityId
+      ) {
+        params.facility_id = scopeFacilityId;
+      } else if (userProfile.role === 'SUPER_ADMIN' && scopeFacilityId) {
+        params.facility_id = scopeFacilityId;
+      }
+
+      const res = await sportHubApi.listBookings(params);
+      const facilitiesById = new Map<number, Facility>(
+        facilitiesRef.current.map((f) => [Number(f.id), f])
+      );
+      const productsById = new Map<number, PosProduct>(
+        posProductsRef.current.map((p) => [Number(p.id), p])
+      );
+      const existingById = new Map<string, Booking>(bookingsRef.current.map((b) => [b.id, b]));
+
+      // Hydrate detail for bookings that have POS services so serviceItemId is available immediately
+      const detailMap = new Map<number, ApiBookingDetail>();
+      const bookingsWithPos = res.items.filter((b) => b.service_subtotal > 0).slice(0, 20);
+      if (bookingsWithPos.length > 0) {
+        await Promise.allSettled(
+          bookingsWithPos.map(async (b) => {
+            const detail = await sportHubApi.getBooking(b.booking_id);
+            detailMap.set(b.booking_id, detail);
+          })
+        );
+      }
+
+      const normalized = res.items.map((summary) => {
+        const sourceObj = detailMap.get(summary.booking_id) ?? summary;
+        return normalizeBooking(sourceObj, {
+          currentUser: userProfile,
+          usersById: usersCacheRef.current,
+          productsById,
+          facilitiesById,
+          existing: existingById.get(String(summary.booking_id)),
+        });
+      });
+
+      setBookings(normalized);
+      bookingsRef.current = normalized;
+      return normalized;
+    },
+    []
+  );
+
+  const loadReportsAndAudit = useCallback(
+    async (
+      userProfile: CurrentUserProfile,
+      options?: {
+        facilityId?: string | 'ALL';
+        dateFrom?: string;
+        dateTo?: string;
+        groupBy?: 'day' | 'month';
+      }
+    ) => {
+      if (userProfile.role !== 'BRANCH_MANAGER' && userProfile.role !== 'SUPER_ADMIN') {
+        setRevenueReport(null);
+        setOccupancyReport(null);
+        setCustomerDebts(null);
+        setLogs([]);
+        return;
+      }
+
+      const rawFacFilter =
+        userProfile.role === 'BRANCH_MANAGER'
+          ? userProfile.facilityId
+          : options?.facilityId && options.facilityId !== 'ALL'
+            ? options.facilityId
+            : undefined;
+      const fid = parseNumericId(rawFacFilter) ?? undefined;
+
+      const [revRes, occRes, debtsRes, auditRes] = await Promise.allSettled([
+        sportHubApi.getRevenueReport({
+          facility_id: fid,
+          date_from: options?.dateFrom,
+          date_to: options?.dateTo,
+          group_by: options?.groupBy ?? 'day',
+        }),
+        sportHubApi.getOccupancyReport({
+          facility_id: fid,
+          date_from: options?.dateFrom,
+          date_to: options?.dateTo,
+        }),
+        sportHubApi.getCustomerDebts({ facility_id: fid }),
+        sportHubApi.getAuditLogs({ limit: 100 }),
+      ]);
+
+      if (revRes.status === 'fulfilled') setRevenueReport(revRes.value);
+      if (occRes.status === 'fulfilled') setOccupancyReport(occRes.value);
+      if (debtsRes.status === 'fulfilled') setCustomerDebts(debtsRes.value);
+      if (auditRes.status === 'fulfilled') {
+        setLogs(auditRes.value.items.map((a) => normalizeAuditLog(a, usersCacheRef.current)));
+      }
+    },
+    []
+  );
+
+  const loadRoleScopedData = useCallback(
+    async (
+      userProfile: CurrentUserProfile | null,
+      facilityOverride?: string | 'ALL'
+    ) => {
+      if (!userProfile || userProfile.role === 'GUEST') {
+        setBookings([]);
+        setMaintenanceBlocks([]);
+        setStaffMembers([]);
+        setLogs([]);
+        setRevenueReport(null);
+        setOccupancyReport(null);
+        setCustomerDebts(null);
+        return;
+      }
+
+      const activeFacilities = facilitiesRef.current;
+      const defaultFacilityId =
+        userProfile.facilityId || activeFacilities[0]?.id || '1';
+
+      // 1. Users list (for Manager/Admin -> powers Staff tab + customer name lookup on bookings/logs)
+      if (userProfile.role === 'BRANCH_MANAGER' || userProfile.role === 'SUPER_ADMIN') {
+        try {
+          const allUsers = await sportHubApi.listUsers({ limit: 100 });
+          const nextMap = new Map<number, ApiUser>();
+          for (const u of allUsers) nextMap.set(u.user_id, u);
+          usersCacheRef.current = nextMap;
+          const staffList = allUsers
+            .map(normalizeStaffMember)
+            .filter((m): m is StaffMember => m !== null);
+          setStaffMembers(staffList);
+        } catch {
+          setStaffMembers([]);
+        }
+      } else {
+        setStaffMembers([]);
+      }
+
+      // 2. Vouchers (for Manager/Admin include facility-scoped vouchers)
+      try {
+        const vParams =
+          userProfile.role === 'BRANCH_MANAGER' || userProfile.role === 'STAFF'
+            ? { facility_id: parseNumericId(defaultFacilityId) ?? undefined }
+            : undefined;
+        const vouchers = await sportHubApi.listVouchers(vParams);
+        setPromoCodes(vouchers.map(normalizeVoucher));
+      } catch {
+        // Keep public vouchers
+      }
+
+      // 3. Court blocks (for Staff/Manager/Admin)
+      if (
+        userProfile.role === 'STAFF' ||
+        userProfile.role === 'BRANCH_MANAGER' ||
+        userProfile.role === 'SUPER_ADMIN'
+      ) {
+        const targetFacIds: number[] =
+          userProfile.role === 'SUPER_ADMIN'
+            ? activeFacilities.map((f) => Number(f.id)).filter((n) => Number.isFinite(n))
+            : [parseNumericId(defaultFacilityId)].filter((n): n is number => n !== null);
+
+        const blockResults = await Promise.allSettled(
+          targetFacIds.map(async (fid) => {
+            const blocks = await sportHubApi.listCourtBlocks(fid);
+            const openH =
+              activeFacilities.find((f) => Number(f.id) === fid)?.openHour ?? OPEN_HOUR;
+            return blocks.map((b) =>
+              normalizeCourtBlock({ ...b, facility_id: b.facility_id ?? fid }, openH)
+            );
+          })
+        );
+        const mergedBlocks: MaintenanceBlock[] = [];
+        for (const r of blockResults) {
+          if (r.status === 'fulfilled') mergedBlocks.push(...r.value);
+        }
+        setMaintenanceBlocks(mergedBlocks);
+      } else {
+        setMaintenanceBlocks([]);
+      }
+
+      // 4. Bookings
+      const scopeFid =
+        userProfile.role === 'STAFF' || userProfile.role === 'BRANCH_MANAGER'
+          ? parseNumericId(defaultFacilityId)
+          : facilityOverride && facilityOverride !== 'ALL'
+            ? parseNumericId(facilityOverride)
+            : null;
+      await hydrateBookingsList(userProfile, scopeFid).catch(() => {});
+
+      // 5. Reports & Audit Logs (Manager/Admin)
+      await loadReportsAndAudit(userProfile, {
+        facilityId:
+          userProfile.role === 'SUPER_ADMIN'
+            ? (facilityOverride ?? 'ALL')
+            : defaultFacilityId,
+      });
+    },
+    [hydrateBookingsList, loadReportsAndAudit]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Mount Bootstrap & Auth-Lost Listener
+  // ---------------------------------------------------------------------------
+
+  const resetToGuestState = useCallback((showToast = false) => {
+    setCurrentUser(null);
+    currentUserRef.current = null;
+    setRoleState('GUEST');
+    setActiveTabState(ROLE_CONFIG.GUEST.defaultTab);
+    setPendingGuestSelection(null);
+    setCustomerProfile({ name: 'Khách vãng lai', phone: '' });
+    setBookings([]);
+    setMaintenanceBlocks([]);
+    setStaffMembers([]);
+    setLogs([]);
+    setRevenueReport(null);
+    setOccupancyReport(null);
+    setCustomerDebts(null);
+    if (showToast) {
+      pushToast({
+        type: 'warning',
+        title: 'Phiên đăng nhập đã hết hạn',
+        description: 'Bạn đã được chuyển về chế độ Khách vãng lai (Guest). Vui lòng đăng nhập lại.',
+      });
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    setOnAuthLost(() => {
+      resetToGuestState(true);
+    });
+    return () => {
+      setOnAuthLost(null);
+    };
+  }, [resetToGuestState]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrap = async () => {
+      setIsLoading(true);
+      setApiError(null);
+      try {
+        const catalog = await loadPublicCatalog();
+        if (cancelled) return;
+
+        const firstFacId = catalog.facilities[0]?.id || '1';
+        setAssignedFacilityIdState(firstFacId);
+
+        let restoredUser: CurrentUserProfile | null = null;
+        if (hasAuthTokens()) {
+          try {
+            const me = await sportHubApi.getMe();
+            if (cancelled) return;
+            restoredUser = normalizeUser(me);
+            usersCacheRef.current.set(me.user_id, me);
+            setCurrentUser(restoredUser);
+            currentUserRef.current = restoredUser;
+            setRoleState(restoredUser.role);
+            setActiveTabState(ROLE_CONFIG[restoredUser.role].defaultTab);
+            setCustomerProfile({
+              name: restoredUser.fullName,
+              phone: restoredUser.phone,
+              email: restoredUser.email,
+              membershipTier: restoredUser.membershipTier,
+            });
+            const userFacId = restoredUser.facilityId || firstFacId;
+            setAssignedFacilityIdState(userFacId);
+            setAdminFacilityFilterState(
+              restoredUser.role === 'SUPER_ADMIN' ? 'ALL' : userFacId
+            );
+          } catch {
+            clearAuthTokens();
+            restoredUser = null;
+          }
+        }
+
+        if (restoredUser) {
+          await loadRoleScopedData(restoredUser);
+        }
+
+        // Always load today's live availability for the primary facility
+        const targetFacId = restoredUser?.facilityId || firstFacId;
+        if (targetFacId) {
+          await fetchAvailabilityForDate(targetFacId, getTodayISO());
+        }
+      } catch (error) {
+        if (!cancelled) {
+          const msg = reportApiError(error, 'Không thể kết nối máy chủ SportHub');
+          setApiError(msg);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    };
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadPublicCatalog, loadRoleScopedData, fetchAvailabilityForDate, reportApiError]);
+
+  // ---------------------------------------------------------------------------
+  // Refresh Helpers
+  // ---------------------------------------------------------------------------
+
+  const refreshAllData = useCallback(async () => {
+    setIsSyncing(true);
+    setApiError(null);
+    try {
+      await loadPublicCatalog();
+      await loadRoleScopedData(currentUserRef.current, adminFacilityFilter);
+      await refreshTrackedAvailability();
+    } catch (error) {
+      const msg = reportApiError(error, 'Lỗi đồng bộ dữ liệu');
+      setApiError(msg);
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [
+    loadPublicCatalog,
+    loadRoleScopedData,
+    adminFacilityFilter,
+    refreshTrackedAvailability,
+    reportApiError,
+  ]);
+
+  const refreshReports = useCallback(
+    async (params?: {
+      facilityId?: string | 'ALL';
+      dateFrom?: string;
+      dateTo?: string;
+      groupBy?: 'day' | 'month';
+    }) => {
+      const user = currentUserRef.current;
+      if (!user) return;
+      setIsSyncing(true);
+      try {
+        await loadReportsAndAudit(user, params);
+      } catch (error) {
+        reportApiError(error, 'Không thể tải báo cáo');
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [loadReportsAndAudit, reportApiError]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Auth & Role Switcher Actions
+  // ---------------------------------------------------------------------------
+
+  const applyAuthenticatedUser = useCallback(
+    async (apiUser: ApiUser, toastTitle?: string) => {
+      const profile = normalizeUser(apiUser);
+      usersCacheRef.current.set(apiUser.user_id, apiUser);
+      setCurrentUser(profile);
+      currentUserRef.current = profile;
+      setRoleState(profile.role);
+      setActiveTabState(ROLE_CONFIG[profile.role].defaultTab);
+      setCustomerProfile({
+        name: profile.fullName,
+        phone: profile.phone,
+        email: profile.email,
+        membershipTier: profile.membershipTier,
+      });
+
+      const fallbackFacId = facilitiesRef.current[0]?.id || '1';
+      const nextFacId = profile.facilityId || fallbackFacId;
+      setAssignedFacilityIdState(nextFacId);
+      setAdminFacilityFilterState(profile.role === 'SUPER_ADMIN' ? 'ALL' : nextFacId);
+
+      await loadRoleScopedData(profile, profile.role === 'SUPER_ADMIN' ? 'ALL' : nextFacId);
+      await refreshTrackedAvailability([{ facilityId: nextFacId, date: getTodayISO() }]);
+
+      if (toastTitle) {
+        pushToast({
+          type: 'success',
+          title: toastTitle,
+          description: `${profile.fullName} • ${ROLE_CONFIG[profile.role].label}`,
+        });
+      }
+    },
+    [loadRoleScopedData, refreshTrackedAvailability, pushToast]
+  );
+
+  const logoutToGuest = useCallback(async () => {
+    setIsSyncing(true);
+    try {
+      if (hasAuthTokens()) {
+        try {
+          await sportHubApi.logout();
+        } catch {
+          clearAuthTokens();
+        }
+      } else {
+        clearAuthTokens();
+      }
+      resetToGuestState(false);
+      await refreshTrackedAvailability();
+      pushToast({
+        type: 'info',
+        title: 'Đã đăng xuất',
+        description: 'Bạn đang xem với vai trò Khách vãng lai (Guest).',
+      });
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [resetToGuestState, refreshTrackedAvailability, pushToast]);
+
+  const loginWithCredentials = useCallback(
+    async (phone: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+      setIsSyncing(true);
+      try {
+        const res = await sportHubApi.login({
+          identifier: phone.trim(),
+          password,
+        });
+        await applyAuthenticatedUser(res.user, `Xin chào, ${res.user.full_name}!`);
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Đăng nhập thất bại');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applyAuthenticatedUser, reportApiError]
+  );
+
+  const registerCustomer = useCallback(
+    async (params: {
+      fullName: string;
+      phone: string;
+      email?: string;
+      password: string;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      setIsSyncing(true);
+      try {
+        const res = await sportHubApi.register({
+          full_name: params.fullName.trim(),
+          phone: params.phone.trim(),
+          email: params.email?.trim() || null,
+          password: params.password,
+        });
+        await applyAuthenticatedUser(res.user, `Đăng ký thành công — Xin chào ${res.user.full_name}!`);
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Đăng ký tài khoản thất bại');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applyAuthenticatedUser, reportApiError]
+  );
+
+  const loginAsCustomer = useCallback(
+    async (_name?: string, _phone?: string): Promise<{ ok: boolean; error?: string }> => {
+      const demo = DEMO_ACCOUNTS.CUSTOMER;
+      return loginWithCredentials(demo.phone, demo.password);
+    },
+    [loginWithCredentials]
+  );
+
+  const setRole = useCallback(
+    async (nextRole: UserRole) => {
+      if (nextRole === 'GUEST') {
+        await logoutToGuest();
+        return;
+      }
+      const cred = DEMO_ACCOUNTS[nextRole];
+      setIsSyncing(true);
+      try {
+        const res = await sportHubApi.login({
+          phone: cred.phone,
+          password: cred.password,
+        });
+        await applyAuthenticatedUser(
+          res.user,
+          `Đã chuyển vai trò: ${ROLE_CONFIG[nextRole].shortLabel}`
+        );
+      } catch (error) {
+        reportApiError(error, `Không thể đăng nhập vai trò ${ROLE_CONFIG[nextRole].shortLabel}`);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [logoutToGuest, applyAuthenticatedUser, reportApiError]
   );
 
   const setActiveTab = useCallback(
@@ -210,8 +1531,9 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       if (role === 'STAFF' || role === 'BRANCH_MANAGER') {
         setAdminFacilityFilterState(facilityId);
       }
+      void fetchAvailabilityForDate(facilityId, getTodayISO());
     },
-    [role]
+    [role, fetchAvailabilityForDate]
   );
 
   const setAdminFacilityFilter = useCallback(
@@ -221,72 +1543,123 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         return;
       }
       setAdminFacilityFilterState(filter);
+      if (currentUserRef.current && currentUserRef.current.role === 'SUPER_ADMIN') {
+        void loadReportsAndAudit(currentUserRef.current, { facilityId: filter });
+      }
     },
-    [role, assignedFacilityId]
+    [role, assignedFacilityId, loadReportsAndAudit]
   );
 
-  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
-    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
-  }, []);
+  // ---------------------------------------------------------------------------
+  // Pricing Preview & Voucher Validation
+  // ---------------------------------------------------------------------------
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
-  const appendLog = useCallback((entry: Omit<ActivityLog, 'id' | 'timestamp'>) => {
-    setLogs((prev) => [
-      {
-        ...entry,
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: Date.now(),
-      },
-      ...prev,
-    ]);
-  }, []);
-
-  const getManagerActor = useCallback(
-    () =>
-      role === 'SUPER_ADMIN'
-        ? { role: 'SUPER_ADMIN' as UserRole, actor: 'Trần Minh Đức (Super Admin)' }
-        : { role: 'BRANCH_MANAGER' as UserRole, actor: 'Quản lý cơ sở' },
-    [role]
-  );
-
-  const loginAsCustomer = useCallback(
-    (name?: string, phone?: string) => {
-      const nextName = name?.trim() || customerProfile.name;
-      const nextPhone = phone?.trim() || customerProfile.phone;
-      setCustomerProfile({ name: nextName, phone: nextPhone });
-      setRoleState('CUSTOMER');
-      setActiveTabState('EXPLORE_BOOK');
-      pushToast({
-        type: 'success',
-        title: `Xin chào, ${nextName}!`,
-        description: pendingGuestSelection
-          ? 'Đã đăng nhập — tiếp tục đặt khung giờ bạn vừa chọn.'
-          : 'Đã chuyển sang tài khoản Khách hàng.',
-      });
+  const previewBookingPrice = useCallback(
+    async (params: {
+      facilityId: string;
+      items: BookingItemInput[];
+      voucherCode?: string | null;
+      source?: 'ONLINE' | 'WALK_IN';
+    }): Promise<ApiPricePreview | null> => {
+      const fid = parseNumericId(params.facilityId);
+      if (!fid || params.items.length === 0) return null;
+      try {
+        return await sportHubApi.previewPrice({
+          facility_id: fid,
+          items: params.items,
+          voucher_code: params.voucherCode || null,
+          source: params.source ?? 'ONLINE',
+        });
+      } catch (error) {
+        reportApiError(error, 'Không thể tính giá chi tiết', true);
+        return null;
+      }
     },
-    [customerProfile.name, customerProfile.phone, pendingGuestSelection, pushToast]
+    [reportApiError]
   );
 
-  const logoutToGuest = useCallback(() => {
-    setPendingGuestSelection(null);
-    setRoleState('GUEST');
-    setActiveTabState('EXPLORE_BOOK');
-    pushToast({
-      type: 'info',
-      title: 'Đã đăng xuất',
-      description: 'Bạn đang xem với vai trò Khách vãng lai (Guest).',
-    });
-  }, [pushToast]);
+  const validateVoucherCode = useCallback(
+    async (params: {
+      code: string;
+      facilityId: string;
+      subtotal?: number;
+      items?: BookingItemInput[];
+    }): Promise<{ ok: boolean; data?: ApiVoucherValidation; error?: string }> => {
+      const fid = parseNumericId(params.facilityId);
+      if (!fid || !params.code.trim()) {
+        return { ok: false, error: 'Vui lòng nhập mã giảm giá hợp lệ.' };
+      }
+      try {
+        const data = await sportHubApi.validateVoucher({
+          code: params.code.trim().toUpperCase(),
+          facility_id: fid,
+          subtotal: params.subtotal,
+          items: params.items,
+        });
+        return { ok: true, data };
+      } catch (error) {
+        const msg = reportApiError(error, 'Mã giảm giá không áp dụng được');
+        return { ok: false, error: msg };
+      }
+    },
+    [reportApiError]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Customer & Booking Lifecycle Actions (Real FastAPI + TiDB Cloud)
+  // ---------------------------------------------------------------------------
+
+  const fetchBookingDetail = useCallback(
+    async (bookingId: string): Promise<Booking | null> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return null;
+      try {
+        const detail = await sportHubApi.getBooking(bid);
+        const facilitiesById = new Map<number, Facility>(
+          facilitiesRef.current.map((f) => [Number(f.id), f])
+        );
+        const productsById = new Map<number, PosProduct>(
+          posProductsRef.current.map((p) => [Number(p.id), p])
+        );
+        const existing = bookingsRef.current.find((b) => b.id === String(bid));
+        const normalized = normalizeBooking(detail, {
+          currentUser: currentUserRef.current,
+          usersById: usersCacheRef.current,
+          productsById,
+          facilitiesById,
+          existing,
+        });
+        setBookings((prev) => {
+          const exists = prev.some((b) => b.id === normalized.id);
+          return exists
+            ? prev.map((b) => (b.id === normalized.id ? normalized : b))
+            : [normalized, ...prev];
+        });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể tải chi tiết đơn', true);
+        return null;
+      }
+    },
+    [reportApiError]
+  );
+
+  const fetchBookingInvoice = useCallback(
+    async (bookingId: string): Promise<ApiBookingInvoice | null> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return null;
+      try {
+        return await sportHubApi.getBookingInvoice(bid);
+      } catch (error) {
+        reportApiError(error, 'Không thể tải hóa đơn');
+        return null;
+      }
+    },
+    [reportApiError]
+  );
 
   const createHoldBookings = useCallback(
-    (params: {
+    async (params: {
       courtId: string;
       dates: string[];
       startSlot: number;
@@ -296,229 +1669,397 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       promo?: PromoCode | null;
       depositPercent: number;
       isRecurring?: boolean;
-    }): Booking[] => {
+      conflictStrategy?: ApiConflictStrategy;
+    }): Promise<Booking[]> => {
       const court = courts.find((c) => c.id === params.courtId);
-      if (!court) return [];
+      if (!court || params.dates.length === 0) {
+        pushToast({
+          type: 'error',
+          title: 'Thiếu thông tin đặt sân',
+          description: 'Vui lòng chọn sân và khung giờ hợp lệ.',
+        });
+        return [];
+      }
 
-      const recurringGroupId = params.isRecurring ? `rec-${Date.now()}` : undefined;
-      const now = Date.now();
-      const holdExpiresAt = now + systemPolicy.holdMinutes * 60 * 1000;
-      const breakdown = calculatePriceBreakdown(
-        court,
-        params.startSlot,
-        params.slotCount,
-        params.promo
-      );
+      const facility = facilities.find((f) => f.id === court.facilityId);
+      const openHour = facility?.openHour ?? OPEN_HOUR;
+      const startTime = slotToTime(params.startSlot, openHour);
+      const endTime = slotToTime(params.startSlot + params.slotCount, openHour);
+      const facilityNumId = Number(court.facilityId);
+      const courtNumId = Number(court.id);
 
-      const newBookings: Booking[] = params.dates.map((date) => ({
-        id: `bk-${now}-${Math.random().toString(36).slice(2, 6)}`,
-        code: nextBookingCode(),
-        facilityId: court.facilityId,
-        courtId: court.id,
-        date,
-        startSlot: params.startSlot,
-        slotCount: params.slotCount,
-        customerName: params.customerName || customerProfile.name,
-        customerPhone: params.customerPhone || customerProfile.phone,
-        isMine: true,
-        isRecurring: params.isRecurring,
-        recurringGroupId,
-        status: 'HOLDING',
-        holdExpiresAt,
-        courtPrice: breakdown.normalAmount + breakdown.peakAmount,
-        lightingFee: breakdown.lightingAmount,
-        discountAmount: breakdown.discountAmount,
-        promoCode: params.promo?.code,
-        totalCourtAmount: breakdown.finalAmount,
-        depositPercent: params.depositPercent,
-        depositPaid: 0,
-        posItems: [],
-        refundStatus: 'NONE',
-        refundAmount: 0,
-        createdAt: now,
-        rescheduleCount: 0,
-      }));
+      setIsSyncing(true);
+      try {
+        let createdSummaries: ApiBookingSummary[] = [];
 
-      setBookings((prev) => [...newBookings, ...prev]);
-      appendLog({
-        role: 'CUSTOMER',
-        actor: params.customerName || customerProfile.name,
-        action: params.isRecurring
-          ? 'Giữ chỗ lịch định kỳ'
-          : `Giữ chỗ ${systemPolicy.holdMinutes} phút`,
-        detail: `${court.name} (${formatSlotRange(params.startSlot, params.slotCount)}) × ${newBookings.length} buổi — chờ thanh toán cọc`,
-        category: 'BOOKING',
-        facilityId: court.facilityId,
-      });
-      return newBookings;
+        if (params.isRecurring) {
+          const sortedDates = [...params.dates].sort();
+          const startDate = sortedDates[0];
+          const endDate = sortedDates[sortedDates.length - 1];
+          const daysSet = new Set<number>();
+          for (const dStr of sortedDates) {
+            const [y, m, d] = dStr.split('-').map(Number);
+            const jsDay = new Date(y, m - 1, d).getDay();
+            daysSet.add(jsWeekdayToBackendWeekday(jsDay));
+          }
+
+          const recurringRes = await sportHubApi.createRecurringBooking({
+            facility_id: facilityNumId,
+            court_ids: [courtNumId],
+            start_date: startDate,
+            end_date: endDate,
+            days_of_week: Array.from(daysSet).sort((a, b) => a - b),
+            start_time: startTime,
+            end_time: endTime,
+            conflict_strategy: params.conflictStrategy ?? 'SKIP_CONFLICTS',
+            voucher_code: params.promo?.code ?? null,
+            source: 'ONLINE',
+            note: `Đặt định kỳ (${sortedDates.length} buổi)`,
+          });
+          createdSummaries = recurringRes.bookings;
+
+          if (recurringRes.skipped_count > 0) {
+            pushToast({
+              type: 'info',
+              title: `Đã tạo ${recurringRes.created_count} buổi định kỳ`,
+              description: `Đã bỏ qua ${recurringRes.skipped_count} ngày trùng lịch.`,
+            });
+          }
+        } else {
+          // Single-session or multi-date online booking (HOLDING with 10-min TTL)
+          const items: BookingItemInput[] = params.dates.map((date) => ({
+            court_id: courtNumId,
+            date,
+            start_time: startTime,
+            end_time: endTime,
+          }));
+          const summary = await sportHubApi.createBooking({
+            facility_id: facilityNumId,
+            items,
+            voucher_code: params.promo?.code ?? null,
+            source: 'ONLINE',
+            deposit_rate: Math.max(0, Math.min(1, params.depositPercent / 100)),
+          });
+          createdSummaries = [summary];
+        }
+
+        const facilitiesById = new Map<number, Facility>(
+          facilitiesRef.current.map((f) => [Number(f.id), f])
+        );
+        const productsById = new Map<number, PosProduct>(
+          posProductsRef.current.map((p) => [Number(p.id), p])
+        );
+        const normalizedCreated = createdSummaries.map((s) =>
+          normalizeBooking(s, {
+            currentUser: currentUserRef.current,
+            usersById: usersCacheRef.current,
+            productsById,
+            facilitiesById,
+          })
+        );
+
+        // Refresh bookings + live availability in TiDB
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        await refreshTrackedAvailability(
+          params.dates.slice(0, 4).map((d) => ({ facilityId: court.facilityId, date: d }))
+        );
+
+        return normalizedCreated;
+      } catch (error) {
+        reportApiError(error, 'Không thể giữ chỗ đặt sân');
+        return [];
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [courts, systemPolicy.holdMinutes, customerProfile.name, customerProfile.phone, appendLog]
+    [
+      courts,
+      facilities,
+      pushToast,
+      hydrateBookingsList,
+      refreshTrackedAvailability,
+      reportApiError,
+    ]
+  );
+
+  const initiateBookingPayment = useCallback(
+    async (
+      bookingId: string,
+      provider: ApiPaymentProvider = 'VIETQR',
+      options?: { transactionType?: 'DEPOSIT' | 'FINAL'; amount?: number; note?: string }
+    ): Promise<ApiCreatePaymentResponse | null> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return null;
+      try {
+        const res = await sportHubApi.createPayment(bid, {
+          provider,
+          transaction_type: options?.transactionType ?? 'DEPOSIT',
+          amount: options?.amount ?? null,
+          note: options?.note ?? null,
+        });
+        return {
+          ...res,
+          qr_url: res.qr_url ?? res.qr_content ?? res.payment_url,
+          qr_payload: res.qr_payload ?? res.qr_content ?? res.transfer_note,
+        };
+      } catch (error) {
+        reportApiError(error, 'Không thể khởi tạo giao dịch thanh toán');
+        return null;
+      }
+    },
+    [reportApiError]
+  );
+
+  const pollPaymentStatus = useCallback(
+    async (paymentId: number): Promise<ApiPayment | null> => {
+      try {
+        const payment = await sportHubApi.getPayment(paymentId);
+        if (payment.status === 'SUCCESS' && currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+          await refreshTrackedAvailability();
+        }
+        return payment;
+      } catch {
+        return null;
+      }
+    },
+    [hydrateBookingsList, refreshTrackedAvailability]
   );
 
   const confirmHoldBookings = useCallback(
-    (bookingIds: string[]) => {
-      const sample = bookings.find((b) => bookingIds.includes(b.id));
-      setBookings((prev) =>
-        prev.map((b) => {
-          if (!bookingIds.includes(b.id)) return b;
-          const depositPaid = Math.round((b.totalCourtAmount * b.depositPercent) / 100);
-          return {
-            ...b,
-            status: 'CONFIRMED',
-            depositPaid,
-            holdExpiresAt: undefined,
-          };
-        })
-      );
-      appendLog({
-        role: 'CUSTOMER',
-        actor: sample?.customerName || customerProfile.name,
-        action: 'Thanh toán cọc thành công',
-        detail: `Xác nhận ${bookingIds.length} đơn đặt sân qua VietQR`,
-        category: 'BOOKING',
-        facilityId: sample?.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: 'Đặt sân thành công!',
-        description: `Đã xác nhận ${bookingIds.length} lịch đặt sân và cập nhật trạng thái trên lưới.`,
-      });
+    async (
+      bookingIds: string[],
+      paymentInfo?: { provider?: ApiPaymentProvider; amount?: number }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (bookingIds.length === 0) return { ok: false, error: 'Không có đơn nào để xác nhận.' };
+      const provider: ApiPaymentProvider = paymentInfo?.provider ?? 'VIETQR';
+
+      setIsSyncing(true);
+      try {
+        const affectedDates: Array<{ facilityId: string; date: string }> = [];
+
+        for (const idStr of bookingIds) {
+          const bid = parseNumericId(idStr);
+          if (!bid) continue;
+
+          // Fetch fresh booking summary/detail from backend for accurate code & amounts
+          const detail = await sportHubApi.getBooking(bid);
+          const firstDate = detail.first_slot?.date ?? getTodayISO();
+          affectedDates.push({ facilityId: String(detail.facility_id), date: firstDate });
+
+          const depositRemaining = Math.max(0, detail.deposit_required - detail.paid_amount);
+          const fallbackRemaining = Math.max(0, detail.grand_total - detail.paid_amount);
+          const amountToPay =
+            paymentInfo?.amount ??
+            (depositRemaining > 0 ? depositRemaining : fallbackRemaining);
+
+          if (amountToPay <= 0) {
+            continue;
+          }
+
+          if (provider === 'CASH') {
+            await sportHubApi.createPayment(bid, {
+              provider: 'CASH',
+              transaction_type: depositRemaining > 0 ? 'DEPOSIT' : 'FINAL',
+              amount: amountToPay,
+              note: 'Xác nhận thanh toán tiền mặt',
+            });
+          } else {
+            // Try real HMAC-signed webhook first (records VIETQR/VNPAY/MOMO in TiDB and transitions HOLDING -> CONFIRMED)
+            try {
+              await sportHubApi.simulateWebhookOrMockPay(
+                provider,
+                {
+                  provider_tx_id: `${provider}-${detail.booking_code}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  booking_code: detail.booking_code,
+                  amount: amountToPay,
+                  status: 'SUCCESS',
+                },
+                { webhookSecret: DEV_WEBHOOK_SECRET }
+              );
+            } catch (webhookErr) {
+              // If backend uses a custom SV_WEBHOOK_SECRET not matching frontend env, fall back cleanly to CASH settlement
+              if (isApiError(webhookErr) && webhookErr.status === 401) {
+                await sportHubApi.createPayment(bid, {
+                  provider: 'CASH',
+                  transaction_type: depositRemaining > 0 ? 'DEPOSIT' : 'FINAL',
+                  amount: amountToPay,
+                  note: `Xác nhận thanh toán (${provider})`,
+                });
+              } else {
+                throw webhookErr;
+              }
+            }
+          }
+        }
+
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        await refreshTrackedAvailability(affectedDates);
+
+        pushToast({
+          type: 'success',
+          title: 'Thanh toán & đặt sân thành công!',
+          description: `Đã xác nhận ${bookingIds.length} đơn đặt sân trên hệ thống.`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Xác nhận thanh toán thất bại');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, customerProfile.name, appendLog, pushToast]
+    [hydrateBookingsList, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
   const releaseHoldBookings = useCallback(
-    (bookingIds: string[]) => {
-      const sample = bookings.find((b) => bookingIds.includes(b.id));
-      setBookings((prev) => prev.filter((b) => !bookingIds.includes(b.id)));
-      appendLog({
-        role: 'CUSTOMER',
-        actor: 'Hệ thống giữ chỗ',
-        action: 'Nhả slot giữ chỗ',
-        detail: `Đã giải phóng ${bookingIds.length} slot hết hạn hoặc hủy thanh toán`,
-        category: 'BOOKING',
-        facilityId: sample?.facilityId,
-      });
+    async (bookingIds: string[]) => {
+      if (bookingIds.length === 0) return;
+      setIsSyncing(true);
+      try {
+        const affectedDates: Array<{ facilityId: string; date: string }> = [];
+        for (const idStr of bookingIds) {
+          const bid = parseNumericId(idStr);
+          if (!bid) continue;
+          const existing = bookingsRef.current.find((b) => b.id === idStr);
+          if (existing) {
+            affectedDates.push({ facilityId: existing.facilityId, date: existing.date });
+          }
+          await sportHubApi
+            .cancelBooking(bid, { reason: 'Hủy giữ chỗ / hết thời gian thanh toán' })
+            .catch(() => {});
+        }
+
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        await refreshTrackedAvailability(affectedDates);
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, appendLog]
+    [hydrateBookingsList, refreshTrackedAvailability]
   );
 
   const cancelBooking = useCallback(
-    (bookingId: string) => {
-      const target = bookings.find((b) => b.id === bookingId);
-      if (!target) return;
+    async (
+      bookingId: string,
+      reason?: string
+    ): Promise<{ ok: boolean; data?: ApiCancelBookingResponse; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return { ok: false, error: 'Mã đơn không hợp lệ.' };
 
-      const evalResult = getRefundPolicyEvaluation(target);
-      const refundStatus =
-        evalResult.tier === 'FULL_REFUND'
-          ? 'PENDING_REFUND'
-          : evalResult.tier === 'RESCHEDULE_ONLY'
-            ? 'RESCHEDULE_CREDIT'
-            : 'FORFEITED';
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      setIsSyncing(true);
+      try {
+        const data = await sportHubApi.cancelBooking(bid, {
+          reason: reason?.trim() || 'Khách hàng hủy lịch',
+        });
 
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId
-            ? {
-                ...b,
-                status: 'CANCELLED',
-                refundStatus,
-                refundAmount: evalResult.refundAmount,
-              }
-            : b
-        )
-      );
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+          if (
+            currentUserRef.current.role === 'BRANCH_MANAGER' ||
+            currentUserRef.current.role === 'SUPER_ADMIN'
+          ) {
+            await loadReportsAndAudit(currentUserRef.current, {
+              facilityId: adminFacilityFilter,
+            }).catch(() => {});
+          }
+        }
+        await refreshTrackedAvailability(
+          target ? [{ facilityId: target.facilityId, date: target.date }] : undefined
+        );
 
-      appendLog({
-        role: 'CUSTOMER',
-        actor: target.customerName,
-        action: 'Hủy đơn đặt sân',
-        detail: `Hủy đơn ${target.code} — ${evalResult.label}`,
-        category: evalResult.tier === 'FULL_REFUND' ? 'REFUND' : 'BOOKING',
-        facilityId: target.facilityId,
-      });
-
-      pushToast({
-        type: evalResult.tier === 'FULL_REFUND' ? 'info' : 'warning',
-        title: `Đã hủy đơn ${target.code}`,
-        description: evalResult.label,
-      });
+        pushToast({
+          type: data.refund_amount > 0 ? 'info' : 'warning',
+          title: `Đã hủy đơn ${data.booking_code}`,
+          description: data.refund_policy,
+        });
+        return { ok: true, data };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể hủy đơn đặt sân');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, appendLog, pushToast]
+    [
+      hydrateBookingsList,
+      loadReportsAndAudit,
+      adminFacilityFilter,
+      refreshTrackedAvailability,
+      pushToast,
+      reportApiError,
+    ]
   );
 
   const rescheduleBooking = useCallback(
-    (
+    async (
       bookingId: string,
       newCourtId: string,
       newDate: string,
       newStartSlot: number,
-      newSlotCount: number
-    ): { ok: boolean; error?: string } => {
-      const target = bookings.find((b) => b.id === bookingId);
+      newSlotCount: number,
+      reason?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      const cid = parseNumericId(newCourtId);
+      if (!bid || !cid) return { ok: false, error: 'Không tìm thấy đơn hoặc sân.' };
+
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
       const court = courts.find((c) => c.id === newCourtId);
-      if (!target || !court) return { ok: false, error: 'Không tìm thấy đơn hoặc sân.' };
+      const facility = facilities.find((f) => f.id === (court?.facilityId ?? target?.facilityId));
+      const openHour = facility?.openHour ?? OPEN_HOUR;
 
-      const available = isRangeAvailable(
-        court,
-        newDate,
-        newStartSlot,
-        newSlotCount,
-        courts,
-        bookings,
-        maintenanceBlocks,
-        bookingId
-      );
-      if (!available) {
-        return {
-          ok: false,
-          error: 'Khung giờ mới đã có lịch khác hoặc bị khóa do sân ghép bận.',
-        };
+      setIsSyncing(true);
+      try {
+        await sportHubApi.rescheduleBooking(bid, {
+          items: [
+            {
+              court_id: cid,
+              date: newDate,
+              start_time: slotToTime(newStartSlot, openHour),
+              end_time: slotToTime(newStartSlot + newSlotCount, openHour),
+            },
+          ],
+          reason: reason?.trim() || 'Đổi lịch đặt sân',
+        });
+
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        const targets: Array<{ facilityId: string; date: string }> = [];
+        if (target) targets.push({ facilityId: target.facilityId, date: target.date });
+        if (court) targets.push({ facilityId: court.facilityId, date: newDate });
+        await refreshTrackedAvailability(targets);
+
+        pushToast({
+          type: 'success',
+          title: `Đã đổi lịch đơn ${target?.code ?? `#${bid}`}`,
+          description: `${court?.name ?? `Sân #${cid}`} • ${formatSlotRange(newStartSlot, newSlotCount)} (${newDate})`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể đổi lịch đặt sân');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
       }
-
-      const breakdown = calculatePriceBreakdown(court, newStartSlot, newSlotCount, null);
-
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId
-            ? {
-                ...b,
-                courtId: newCourtId,
-                facilityId: court.facilityId,
-                date: newDate,
-                startSlot: newStartSlot,
-                slotCount: newSlotCount,
-                courtPrice: breakdown.normalAmount + breakdown.peakAmount,
-                lightingFee: breakdown.lightingAmount,
-                discountAmount: 0,
-                totalCourtAmount: breakdown.finalAmount,
-                rescheduleCount: b.rescheduleCount + 1,
-              }
-            : b
-        )
-      );
-
-      appendLog({
-        role: 'CUSTOMER',
-        actor: target.customerName,
-        action: 'Đổi lịch đặt sân',
-        detail: `Đơn ${target.code} chuyển sang ${court.name} • ${newDate} (${formatSlotRange(newStartSlot, newSlotCount)})`,
-        category: 'BOOKING',
-        facilityId: court.facilityId,
-      });
-
-      pushToast({
-        type: 'success',
-        title: `Đã đổi lịch đơn ${target.code}`,
-        description: `${court.name} • ${formatSlotRange(newStartSlot, newSlotCount)} (${newDate})`,
-      });
-      return { ok: true };
     },
-    [bookings, courts, maintenanceBlocks, appendLog, pushToast]
+    [courts, facilities, hydrateBookingsList, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
+  // ---------------------------------------------------------------------------
+  // Staff Onsite & POS Actions
+  // ---------------------------------------------------------------------------
+
   const createWalkInBooking = useCallback(
-    (params: {
+    async (params: {
       courtId: string;
       date: string;
       startSlot: number;
@@ -526,577 +2067,855 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       customerName: string;
       customerPhone: string;
       autoCheckIn: boolean;
-    }): { ok: boolean; booking?: Booking; error?: string } => {
+      customerId?: number;
+    }): Promise<{ ok: boolean; booking?: Booking; error?: string }> => {
       const court = courts.find((c) => c.id === params.courtId);
       if (!court) return { ok: false, error: 'Không tìm thấy sân.' };
 
-      const available = isRangeAvailable(
-        court,
-        params.date,
-        params.startSlot,
-        params.slotCount,
-        courts,
-        bookings,
-        maintenanceBlocks
-      );
-      if (!available) {
-        return { ok: false, error: 'Khung giờ này bị trùng hoặc khóa bởi sân liên kết.' };
+      const facility = facilities.find((f) => f.id === court.facilityId);
+      const openHour = facility?.openHour ?? OPEN_HOUR;
+      const cleanName = params.customerName.trim() || 'Khách vãng lai';
+      const cleanPhone = params.customerPhone.trim() || 'Tại quầy';
+
+      setIsSyncing(true);
+      try {
+        const created = await sportHubApi.createBooking({
+          facility_id: Number(court.facilityId),
+          items: [
+            {
+              court_id: Number(court.id),
+              date: params.date,
+              start_time: slotToTime(params.startSlot, openHour),
+              end_time: slotToTime(params.startSlot + params.slotCount, openHour),
+            },
+          ],
+          source: 'WALK_IN',
+          customer_id: params.customerId ?? null,
+          initial_status: params.autoCheckIn ? 'CHECKED_IN' : 'CONFIRMED',
+          note: `Khách: ${cleanName} (${cleanPhone}) | Walk-in tại quầy`,
+        });
+
+        const facilitiesById = new Map<number, Facility>(
+          facilitiesRef.current.map((f) => [Number(f.id), f])
+        );
+        const productsById = new Map<number, PosProduct>(
+          posProductsRef.current.map((p) => [Number(p.id), p])
+        );
+        const normalized = normalizeBooking(created, {
+          currentUser: currentUserRef.current,
+          usersById: usersCacheRef.current,
+          productsById,
+          facilitiesById,
+        });
+
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        await refreshTrackedAvailability([{ facilityId: court.facilityId, date: params.date }]);
+
+        pushToast({
+          type: 'success',
+          title: `Đã tạo đơn Walk-in ${normalized.code}`,
+          description: `${court.name} • ${params.autoCheckIn ? 'Đã Check-in ngay' : 'Đã giữ lịch'}`,
+        });
+        return { ok: true, booking: normalized };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể tạo đơn Walk-in');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
       }
-
-      const breakdown = calculatePriceBreakdown(court, params.startSlot, params.slotCount, null);
-      const now = Date.now();
-      const newBooking: Booking = {
-        id: `bk-wi-${now}`,
-        code: nextBookingCode(),
-        facilityId: court.facilityId,
-        courtId: court.id,
-        date: params.date,
-        startSlot: params.startSlot,
-        slotCount: params.slotCount,
-        customerName: params.customerName.trim() || 'Khách vãng lai',
-        customerPhone: params.customerPhone.trim() || 'Tại quầy',
-        isWalkIn: true,
-        status: params.autoCheckIn ? 'CHECKED_IN' : 'CONFIRMED',
-        courtPrice: breakdown.normalAmount + breakdown.peakAmount,
-        lightingFee: breakdown.lightingAmount,
-        discountAmount: 0,
-        totalCourtAmount: breakdown.finalAmount,
-        depositPercent: 0,
-        depositPaid: 0,
-        posItems: [],
-        refundStatus: 'NONE',
-        refundAmount: 0,
-        createdAt: now,
-        checkedInAt: params.autoCheckIn ? now : undefined,
-        rescheduleCount: 0,
-        notes: 'Khách vãng lai (Walk-in không cọc)',
-      };
-
-      setBookings((prev) => [newBooking, ...prev]);
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy trực sân' : getManagerActor().actor,
-        action: 'Tạo đơn Walk-in',
-        detail: `${newBooking.code} • ${newBooking.customerName} tại ${court.name} (${formatSlotRange(params.startSlot, params.slotCount)})`,
-        category: 'STAFF',
-        facilityId: court.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã tạo đơn Walk-in ${newBooking.code}`,
-        description: `${court.name} • ${params.autoCheckIn ? 'Đã Check-in ngay' : 'Đã giữ lịch'}`,
-      });
-      return { ok: true, booking: newBooking };
     },
-    [courts, bookings, maintenanceBlocks, role, getManagerActor, appendLog, pushToast]
+    [courts, facilities, hydrateBookingsList, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
   const checkInBooking = useCallback(
-    (bookingId: string) => {
-      const target = bookings.find((b) => b.id === bookingId);
-      if (!target) return;
-      const court = courts.find((c) => c.id === target.courtId);
+    async (bookingId: string): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return { ok: false, error: 'Mã đơn không hợp lệ.' };
 
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId ? { ...b, status: 'CHECKED_IN', checkedInAt: Date.now() } : b
-        )
-      );
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy trực sân' : getManagerActor().actor,
-        action: 'Check-in nhận sân',
-        detail: `Check-in ${target.code} (${target.customerName}) tại ${court?.name ?? target.courtId}`,
-        category: 'STAFF',
-        facilityId: target.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Check-in thành công: ${court?.name}`,
-        description: `${target.customerName} đã vào sân (Live).`,
-      });
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      const court = courts.find((c) => c.id === target?.courtId);
+
+      setIsSyncing(true);
+      try {
+        await sportHubApi.checkInBooking(bid);
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        await refreshTrackedAvailability(
+          target ? [{ facilityId: target.facilityId, date: target.date }] : undefined
+        );
+        pushToast({
+          type: 'success',
+          title: `Check-in thành công: ${court?.name ?? target?.code ?? `#${bid}`}`,
+          description: `${target?.customerName ?? 'Khách'} đã vào sân (Live).`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể Check-in');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, courts, role, getManagerActor, appendLog, pushToast]
+    [courts, hydrateBookingsList, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
   const markNoShow = useCallback(
-    (bookingId: string) => {
-      const target = bookings.find((b) => b.id === bookingId);
-      if (!target) return;
-      const court = courts.find((c) => c.id === target.courtId);
+    async (bookingId: string, reason?: string): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return { ok: false, error: 'Mã đơn không hợp lệ.' };
 
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId
-            ? {
-                ...b,
-                status: 'NO_SHOW',
-                refundStatus: b.depositPaid > 0 ? 'FORFEITED' : 'NONE',
-                refundAmount: 0,
-              }
-            : b
-        )
-      );
-
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy trực sân' : getManagerActor().actor,
-        action: 'Đánh dấu No-show',
-        detail: `Đơn ${target.code} (${target.customerName}) vắng mặt tại ${court?.name ?? target.courtId} (${formatSlotRange(target.startSlot, target.slotCount)})`,
-        category: 'STAFF',
-        facilityId: target.facilityId,
-      });
-
-      pushToast({
-        type: 'warning',
-        title: `Đã đánh dấu No-show: ${target.code}`,
-        description: `${target.customerName} không đến nhận sân — slot đã giải phóng.`,
-      });
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      setIsSyncing(true);
+      try {
+        await sportHubApi.markNoShowBooking(bid, { reason: reason ?? 'Khách không đến nhận sân' });
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+        }
+        await refreshTrackedAvailability(
+          target ? [{ facilityId: target.facilityId, date: target.date }] : undefined
+        );
+        pushToast({
+          type: 'warning',
+          title: `Đã đánh dấu No-show: ${target?.code ?? `#${bid}`}`,
+          description: 'Slot đã được giải phóng trên hệ thống.',
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể đánh dấu No-show');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, courts, role, getManagerActor, appendLog, pushToast]
+    [hydrateBookingsList, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
   const moveBookingCourt = useCallback(
-    (bookingId: string, targetCourtId: string): { ok: boolean; error?: string } => {
-      const target = bookings.find((b) => b.id === bookingId);
-      const newCourt = courts.find((c) => c.id === targetCourtId);
-      if (!target || !newCourt) return { ok: false, error: 'Không tìm thấy sân đích.' };
-
-      const available = isRangeAvailable(
-        newCourt,
+    async (bookingId: string, targetCourtId: string): Promise<{ ok: boolean; error?: string }> => {
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      if (!target) return { ok: false, error: 'Không tìm thấy đơn đặt sân.' };
+      return rescheduleBooking(
+        bookingId,
+        targetCourtId,
         target.date,
         target.startSlot,
         target.slotCount,
-        courts,
-        bookings,
-        maintenanceBlocks,
-        bookingId
+        'Đổi sân tại quầy'
       );
-      if (!available) {
-        return {
-          ok: false,
-          error: `${newCourt.name} không trống vào khung giờ ${formatSlotRange(target.startSlot, target.slotCount)}.`,
-        };
-      }
-
-      const oldCourt = courts.find((c) => c.id === target.courtId);
-      setBookings((prev) =>
-        prev.map((b) => (b.id === bookingId ? { ...b, courtId: targetCourtId } : b))
-      );
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy trực sân' : getManagerActor().actor,
-        action: 'Đổi sân trực tiếp',
-        detail: `Chuyển đơn ${target.code} từ ${oldCourt?.name} → ${newCourt.name}`,
-        category: 'STAFF',
-        facilityId: target.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã đổi sang ${newCourt.name}`,
-        description: `Đơn ${target.code} (${target.customerName})`,
-      });
-      return { ok: true };
     },
-    [bookings, courts, maintenanceBlocks, role, getManagerActor, appendLog, pushToast]
+    [rescheduleBooking]
   );
 
   const extendBooking = useCallback(
-    (bookingId: string, extraSlots: number): { ok: boolean; error?: string } => {
-      const target = bookings.find((b) => b.id === bookingId);
-      if (!target) return { ok: false, error: 'Không tìm thấy đơn.' };
-      const court = courts.find((c) => c.id === target.courtId);
-      if (!court) return { ok: false, error: 'Không tìm thấy sân.' };
-
-      const newSlotCount = target.slotCount + extraSlots;
-      const available = isRangeAvailable(
-        court,
+    async (bookingId: string, extraSlots: number): Promise<{ ok: boolean; error?: string }> => {
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      if (!target) return { ok: false, error: 'Không tìm thấy đơn đặt sân.' };
+      return rescheduleBooking(
+        bookingId,
+        target.courtId,
         target.date,
         target.startSlot,
-        newSlotCount,
-        courts,
-        bookings,
-        maintenanceBlocks,
-        bookingId
+        target.slotCount + extraSlots,
+        `Gia hạn +${extraSlots * 30} phút`
       );
-      if (!available) {
-        return {
-          ok: false,
-          error: 'Khung giờ liền sau đã có lịch đặt hoặc bị khóa sân ghép.',
-        };
-      }
-
-      const breakdown = calculatePriceBreakdown(court, target.startSlot, newSlotCount, null);
-      const newTotal = Math.max(0, breakdown.subtotal - target.discountAmount);
-
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId
-            ? {
-                ...b,
-                slotCount: newSlotCount,
-                courtPrice: breakdown.normalAmount + breakdown.peakAmount,
-                lightingFee: breakdown.lightingAmount,
-                totalCourtAmount: newTotal,
-              }
-            : b
-        )
-      );
-
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy trực sân' : getManagerActor().actor,
-        action: 'Gia hạn giờ chơi',
-        detail: `Gia hạn +${extraSlots * 30} phút cho ${target.code} tại ${court.name} → ${formatSlotRange(target.startSlot, newSlotCount)}`,
-        category: 'STAFF',
-        facilityId: target.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã gia hạn +${extraSlots * 30} phút`,
-        description: `${court.name} • Tổng tiền sân mới: ${formatVND(newTotal)}`,
-      });
-      return { ok: true };
     },
-    [bookings, courts, maintenanceBlocks, role, getManagerActor, appendLog, pushToast]
+    [rescheduleBooking]
   );
 
-  const addPosItem = useCallback(
-    (bookingId: string, productId: string) => {
-      const product = posProducts.find((p) => p.id === productId);
-      if (!product || product.stock <= 0) {
-        pushToast({
-          type: 'warning',
-          title: 'Hết tồn kho',
-          description: `${product?.name ?? 'Sản phẩm'} đã hết hàng tại quầy.`,
-        });
-        return;
-      }
-
-      setPosProducts((prev) =>
-        prev.map((p) => (p.id === productId ? { ...p, stock: p.stock - 1 } : p))
-      );
-
-      setBookings((prev) =>
-        prev.map((b) => {
-          if (b.id !== bookingId) return b;
-          const existing = b.posItems.find((i) => i.productId === productId);
-          const nextItems = existing
-            ? b.posItems.map((i) =>
-                i.productId === productId ? { ...i, quantity: i.quantity + 1 } : i
-              )
-            : [
-                ...b.posItems,
-                {
-                  productId: product.id,
-                  name: product.name,
-                  category: product.category,
-                  unitPrice: product.price,
-                  quantity: 1,
-                },
-              ];
-          return { ...b, posItems: nextItems };
-        })
-      );
-
-      const bk = bookings.find((b) => b.id === bookingId);
-      const court = courts.find((c) => c.id === bk?.courtId);
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy POS' : getManagerActor().actor,
-        action: 'Thêm dịch vụ POS',
-        detail: `+1 ${product.name} (${formatVND(product.price)}) cho ${court?.name ?? bookingId}`,
-        category: 'POS',
-        facilityId: bk?.facilityId,
+  const refreshFacilityPosProducts = useCallback(async (facilityId: number) => {
+    try {
+      const res = await sportHubApi.listPosProducts(facilityId);
+      const updated = res.products.map(normalizePosProduct);
+      setPosProducts((prev) => {
+        const others = prev.filter((p) => p.facilityId !== String(facilityId));
+        return [...others, ...updated];
       });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const addPosItem = useCallback(
+    async (
+      bookingId: string,
+      productId: string,
+      quantity = 1
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      const pid = parseNumericId(productId);
+      if (!bid || !pid) return { ok: false, error: 'Thiếu mã đơn hoặc sản phẩm.' };
+
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      setIsSyncing(true);
+      try {
+        await sportHubApi.addBookingService(bid, {
+          items: [{ product_id: pid, quantity }],
+        });
+
+        await Promise.all([
+          fetchBookingDetail(bookingId),
+          target ? refreshFacilityPosProducts(Number(target.facilityId)) : Promise.resolve(),
+        ]);
+
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể thêm dịch vụ POS');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [posProducts, bookings, courts, role, getManagerActor, appendLog, pushToast]
+    [fetchBookingDetail, refreshFacilityPosProducts, reportApiError]
   );
 
   const removePosItem = useCallback(
-    (bookingId: string, productId: string) => {
-      const bk = bookings.find((b) => b.id === bookingId);
-      const existing = bk?.posItems.find((i) => i.productId === productId);
-      if (!existing) return;
+    async (bookingId: string, productIdOrItemId: string): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return { ok: false, error: 'Mã đơn không hợp lệ.' };
 
-      setPosProducts((prev) =>
-        prev.map((p) => (p.id === productId ? { ...p, stock: p.stock + 1 } : p))
-      );
+      setIsSyncing(true);
+      try {
+        // Ensure we have real serviceItemId from GET /bookings/{id}
+        let target = bookingsRef.current.find((b) => b.id === bookingId);
+        if (!target || target.posItems.every((i) => i.serviceItemId == null)) {
+          target = (await fetchBookingDetail(bookingId)) ?? target;
+        }
+        if (!target) return { ok: false, error: 'Không tìm thấy đơn đặt sân.' };
 
-      setBookings((prev) =>
-        prev.map((b) => {
-          if (b.id !== bookingId) return b;
-          const nextItems = b.posItems
-            .map((i) =>
-              i.productId === productId ? { ...i, quantity: i.quantity - 1 } : i
-            )
-            .filter((i) => i.quantity > 0);
-          return { ...b, posItems: nextItems };
-        })
-      );
+        const matchByItemId = target.posItems.find(
+          (i) => i.serviceItemId != null && String(i.serviceItemId) === productIdOrItemId
+        );
+        // Find the last matching line for this productId
+        const matchingByProduct = target.posItems.filter((i) => i.productId === productIdOrItemId);
+        const targetItem = matchByItemId ?? matchingByProduct[matchingByProduct.length - 1];
+
+        if (!targetItem?.serviceItemId) {
+          return { ok: false, error: 'Không tìm thấy dòng dịch vụ cần xóa.' };
+        }
+
+        await sportHubApi.deleteBookingService(bid, targetItem.serviceItemId);
+
+        await Promise.all([
+          fetchBookingDetail(bookingId),
+          refreshFacilityPosProducts(Number(target.facilityId)),
+        ]);
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể xóa dịch vụ POS');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings]
+    [fetchBookingDetail, refreshFacilityPosProducts, reportApiError]
   );
 
   const checkoutBooking = useCallback(
-    (bookingId: string) => {
-      const target = bookings.find((b) => b.id === bookingId);
-      if (!target) return;
-      const court = courts.find((c) => c.id === target.courtId);
-      const posTotal = getBookingPosTotal(target);
-      const amountDue = Math.max(0, target.totalCourtAmount + posTotal - target.depositPaid);
+    async (
+      bookingId: string,
+      paymentMethod: ApiPaymentProvider = 'CASH',
+      note?: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return { ok: false, error: 'Mã đơn không hợp lệ.' };
 
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId
-            ? { ...b, status: 'COMPLETED', completedAt: Date.now() }
-            : b
-        )
-      );
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      setIsSyncing(true);
+      try {
+        const detail = await sportHubApi.checkOutBooking(bid, {
+          settle_remaining: true,
+          provider: paymentMethod,
+          note: note ?? 'Thanh toán tất toán tại quầy',
+        });
 
-      appendLog({
-        role: role === 'STAFF' ? 'STAFF' : getManagerActor().role,
-        actor: role === 'STAFF' ? 'NV Quầy POS' : getManagerActor().actor,
-        action: 'Check-out & Chốt hóa đơn',
-        detail: `${target.code} (${court?.name}) — Thu tại quầy ${formatVND(amountDue)} (Tổng ${formatVND(target.totalCourtAmount + posTotal)})`,
-        category: 'POS',
-        facilityId: target.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã chốt đơn ${target.code}`,
-        description: `Thu tại quầy: ${formatVND(amountDue)}. Doanh thu đã cập nhật về Dashboard.`,
-      });
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+          if (
+            currentUserRef.current.role === 'BRANCH_MANAGER' ||
+            currentUserRef.current.role === 'SUPER_ADMIN'
+          ) {
+            await loadReportsAndAudit(currentUserRef.current, {
+              facilityId: adminFacilityFilter,
+            }).catch(() => {});
+          }
+        }
+        await refreshTrackedAvailability(
+          target ? [{ facilityId: target.facilityId, date: target.date }] : undefined
+        );
+
+        pushToast({
+          type: 'success',
+          title: `Đã chốt đơn ${detail.booking_code}`,
+          description: `Tổng thanh toán: ${formatVND(detail.grand_total)} • Trạng thái: Hoàn tất.`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể Check-out & chốt đơn');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, courts, role, getManagerActor, appendLog, pushToast]
+    [
+      hydrateBookingsList,
+      loadReportsAndAudit,
+      adminFacilityFilter,
+      refreshTrackedAvailability,
+      pushToast,
+      reportApiError,
+    ]
   );
 
+  // ---------------------------------------------------------------------------
+  // Manager & Super Admin Actions (Real FastAPI + TiDB Cloud)
+  // ---------------------------------------------------------------------------
+
   const updateCourtPricing = useCallback(
-    (courtId: string, pricing: CourtPricing) => {
+    async (courtId: string, pricing: CourtPricing): Promise<{ ok: boolean; error?: string }> => {
+      const cid = parseNumericId(courtId);
       const court = courts.find((c) => c.id === courtId);
-      const { role: actorRole, actor } = getManagerActor();
-      setCourts((prev) =>
-        prev.map((c) => (c.id === courtId ? { ...c, pricing } : c))
-      );
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Cập nhật bảng giá',
-        detail: `${court?.name}: Thường ${formatVND(pricing.normalRatePerHour)}/g • Vàng ${formatVND(pricing.peakRatePerHour)}/g • Đèn ${formatVND(pricing.lightingSurchargePerHour)}/g`,
-        category: 'MANAGER',
-        facilityId: court?.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã lưu bảng giá ${court?.name}`,
-        description: 'Giá mới áp dụng ngay lập tức trên Cổng Khách hàng.',
-      });
+      if (!cid || !court) return { ok: false, error: 'Không tìm thấy sân.' };
+
+      const fid = Number(court.facilityId);
+      const facility = facilities.find((f) => f.id === court.facilityId);
+      const openTime = facility?.openTime ?? '06:00';
+      const closeTime = facility?.closeTime ?? '23:00';
+
+      setIsSyncing(true);
+      try {
+        const currentRules = await sportHubApi.listPricingRules(fid, {
+          sport_type: court.sport,
+        });
+        const courtRules = currentRules.filter(
+          (r) => r.court_id === cid && r.is_active !== false
+        );
+
+        if (courtRules.length > 0) {
+          // Update existing court-specific pricing rules via PATCH /pricing-rules/{id}
+          await Promise.all(
+            courtRules.map((rule) => {
+              const isPeak = rule.start_time >= '17:00' && rule.start_time < '21:00';
+              const isEvening = rule.end_time > '18:00';
+              return sportHubApi.updatePricingRule(rule.rule_id, {
+                price_per_hour: isPeak ? pricing.peakRatePerHour : pricing.normalRatePerHour,
+                lighting_fee_per_hour: isEvening ? pricing.lightingSurchargePerHour : 0,
+              });
+            })
+          );
+        } else {
+          // Create court-specific override rules (priority 10) for WEEKDAY and WEEKEND
+          const dayTypes: Array<'WEEKDAY' | 'WEEKEND'> = ['WEEKDAY', 'WEEKEND'];
+          for (const dayType of dayTypes) {
+            await sportHubApi.createPricingRule(fid, {
+              name: `${court.name} — Giờ thường sáng/chiều (${dayType})`,
+              sport_type: court.sport,
+              court_id: cid,
+              day_type: dayType,
+              start_time: openTime,
+              end_time: '17:00',
+              price_per_hour: pricing.normalRatePerHour,
+              lighting_fee_per_hour: 0,
+              priority: 10,
+            });
+            await sportHubApi.createPricingRule(fid, {
+              name: `${court.name} — Giờ vàng (${dayType})`,
+              sport_type: court.sport,
+              court_id: cid,
+              day_type: dayType,
+              start_time: '17:00',
+              end_time: '21:00',
+              price_per_hour: pricing.peakRatePerHour,
+              lighting_fee_per_hour: pricing.lightingSurchargePerHour,
+              priority: 10,
+            });
+            if (closeTime > '21:00') {
+              await sportHubApi.createPricingRule(fid, {
+                name: `${court.name} — Giờ tối muộn (${dayType})`,
+                sport_type: court.sport,
+                court_id: cid,
+                day_type: dayType,
+                start_time: '21:00',
+                end_time: closeTime,
+                price_per_hour: pricing.normalRatePerHour,
+                lighting_fee_per_hour: pricing.lightingSurchargePerHour,
+                priority: 10,
+              });
+            }
+          }
+        }
+
+        await loadPublicCatalog();
+        await refreshTrackedAvailability();
+
+        pushToast({
+          type: 'success',
+          title: `Đã lưu bảng giá ${court.name}`,
+          description: `Thường ${formatVND(pricing.normalRatePerHour)}/g • Vàng ${formatVND(pricing.peakRatePerHour)}/g • Đèn ${formatVND(pricing.lightingSurchargePerHour)}/g`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể cập nhật bảng giá');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [courts, getManagerActor, appendLog, pushToast]
+    [courts, facilities, loadPublicCatalog, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
   const addMaintenanceBlock = useCallback(
-    (block: Omit<MaintenanceBlock, 'id'>) => {
+    async (block: Omit<MaintenanceBlock, 'id'>): Promise<{ ok: boolean; error?: string }> => {
+      const cid = parseNumericId(block.courtId);
+      if (!cid) return { ok: false, error: 'Sân không hợp lệ.' };
+
       const court = courts.find((c) => c.id === block.courtId);
-      const { role: actorRole, actor } = getManagerActor();
-      const newBlock: MaintenanceBlock = {
-        ...block,
-        id: `mt-${Date.now()}`,
-      };
-      setMaintenanceBlocks((prev) => [newBlock, ...prev]);
-      appendLog({
-        role: actorRole,
-        actor,
-        action: block.type === 'MAINTENANCE' ? 'Khóa lịch bảo trì' : 'Khóa lịch sự kiện',
-        detail: `${court?.name} (${block.date} • ${formatSlotRange(block.startSlot, block.slotCount)}): ${block.reason}`,
-        category: 'MANAGER',
-        facilityId: block.facilityId,
-      });
-      pushToast({
-        type: 'info',
-        title: `Đã khóa ${court?.name}`,
-        description: `${formatSlotRange(block.startSlot, block.slotCount)} — ${block.reason}`,
-      });
+      const facility = facilities.find((f) => f.id === (court?.facilityId ?? block.facilityId));
+      const openHour = facility?.openHour ?? OPEN_HOUR;
+
+      setIsSyncing(true);
+      try {
+        const reasonText =
+          block.type === 'EVENT' ? `[Sự kiện] ${block.reason.trim()}` : block.reason.trim();
+        await sportHubApi.createCourtBlock(cid, {
+          start_at: dateAndSlotToIso(block.date, block.startSlot, openHour),
+          end_at: dateAndSlotToIso(block.date, block.startSlot + block.slotCount, openHour),
+          reason: reasonText,
+        });
+
+        await loadRoleScopedData(currentUserRef.current, adminFacilityFilter);
+        await refreshTrackedAvailability([
+          { facilityId: court?.facilityId ?? block.facilityId, date: block.date },
+        ]);
+
+        pushToast({
+          type: 'info',
+          title: `Đã khóa ${court?.name ?? `Sân #${cid}`}`,
+          description: `${formatSlotRange(block.startSlot, block.slotCount)} — ${block.reason}`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể tạo lịch khóa sân');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [courts, getManagerActor, appendLog, pushToast]
+    [
+      courts,
+      facilities,
+      loadRoleScopedData,
+      adminFacilityFilter,
+      refreshTrackedAvailability,
+      pushToast,
+      reportApiError,
+    ]
   );
 
   const removeMaintenanceBlock = useCallback(
-    (id: string) => {
+    async (id: string): Promise<{ ok: boolean; error?: string }> => {
+      const blockId = parseNumericId(id);
+      if (!blockId) return { ok: false, error: 'Mã khóa sân không hợp lệ.' };
+
       const block = maintenanceBlocks.find((m) => m.id === id);
       const court = courts.find((c) => c.id === block?.courtId);
-      const { role: actorRole, actor } = getManagerActor();
-      setMaintenanceBlocks((prev) => prev.filter((m) => m.id !== id));
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Mở khóa sân',
-        detail: `Gỡ khóa ${court?.name ?? ''} (${block?.reason ?? ''})`,
-        category: 'MANAGER',
-        facilityId: block?.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: 'Đã mở khóa khung giờ',
-        description: `${court?.name ?? ''} đã sẵn sàng nhận lịch trở lại.`,
-      });
+
+      setIsSyncing(true);
+      try {
+        await sportHubApi.deleteCourtBlock(blockId);
+        await loadRoleScopedData(currentUserRef.current, adminFacilityFilter);
+        await refreshTrackedAvailability(
+          block ? [{ facilityId: block.facilityId, date: block.date }] : undefined
+        );
+
+        pushToast({
+          type: 'success',
+          title: 'Đã mở khóa khung giờ',
+          description: `${court?.name ?? ''} đã sẵn sàng nhận lịch trở lại.`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể gỡ lịch khóa sân');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [maintenanceBlocks, courts, getManagerActor, appendLog, pushToast]
+    [
+      maintenanceBlocks,
+      courts,
+      loadRoleScopedData,
+      adminFacilityFilter,
+      refreshTrackedAvailability,
+      pushToast,
+      reportApiError,
+    ]
   );
 
   const markRefundProcessed = useCallback(
-    (bookingId: string) => {
-      const target = bookings.find((b) => b.id === bookingId);
-      if (!target) return;
-      const { role: actorRole, actor } = getManagerActor();
-      setBookings((prev) =>
-        prev.map((b) =>
-          b.id === bookingId ? { ...b, refundStatus: 'REFUNDED' } : b
-        )
-      );
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Đã hoàn tiền cọc',
-        detail: `Hoàn ${formatVND(target.refundAmount)} cho đơn ${target.code} (${target.customerName})`,
-        category: 'REFUND',
-        facilityId: target.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã xác nhận hoàn cọc ${target.code}`,
-        description: `Số tiền hoàn: ${formatVND(target.refundAmount)}`,
-      });
+    async (
+      bookingId: string,
+      options?: { amount?: number; reason?: string; provider?: ApiPaymentProvider }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const bid = parseNumericId(bookingId);
+      if (!bid) return { ok: false, error: 'Mã đơn không hợp lệ.' };
+
+      const target = bookingsRef.current.find((b) => b.id === bookingId);
+      setIsSyncing(true);
+      try {
+        const res = await sportHubApi.processRefund(bid, {
+          amount: options?.amount ?? null,
+          reason: options?.reason ?? 'Hoàn tiền cọc theo phê duyệt của quản lý',
+          provider: options?.provider ?? 'VIETQR',
+        });
+
+        if (currentUserRef.current) {
+          await hydrateBookingsList(currentUserRef.current).catch(() => {});
+          await loadReportsAndAudit(currentUserRef.current, {
+            facilityId: adminFacilityFilter,
+          }).catch(() => {});
+        }
+
+        pushToast({
+          type: 'success',
+          title: `Đã xác nhận hoàn cọc ${target?.code ?? `#${bid}`}`,
+          description: `Số tiền hoàn: ${formatVND(res.amount)}`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể xử lý hoàn tiền');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [bookings, getManagerActor, appendLog, pushToast]
+    [hydrateBookingsList, loadReportsAndAudit, adminFacilityFilter, pushToast, reportApiError]
   );
 
   const addFacility = useCallback(
-    (facility: Omit<Facility, 'id'>): Facility => {
-      const newFacility: Facility = {
-        ...facility,
-        id: `fac-${Date.now()}`,
-      };
-      setFacilities((prev) => [...prev, newFacility]);
-      appendLog({
-        role: 'SUPER_ADMIN',
-        actor: 'Trần Minh Đức (Super Admin)',
-        action: 'Thêm chi nhánh mới',
-        detail: `Khởi tạo cơ sở ${newFacility.name} (${newFacility.district})`,
-        category: 'SYSTEM',
-        facilityId: newFacility.id,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã thêm cơ sở ${newFacility.shortName}`,
-        description: `${newFacility.address}`,
-      });
-      return newFacility;
+    async (facility: Omit<Facility, 'id'>): Promise<Facility | null> => {
+      setIsSyncing(true);
+      try {
+        const openTime =
+          facility.openTime ?? `${String(facility.openHour || 6).padStart(2, '0')}:00`;
+        const closeTime =
+          facility.closeTime ?? `${String(facility.closeHour || 23).padStart(2, '0')}:00`;
+        const created = await sportHubApi.createFacility({
+          name: facility.name.trim(),
+          address: facility.address.trim(),
+          open_time: openTime,
+          close_time: closeTime,
+          slot_step_minutes: facility.slotStepMinutes === 60 ? 60 : 30,
+          deposit_rate: facility.depositRate ?? 0.3,
+          amenities: facility.amenities ?? null,
+        });
+        await loadPublicCatalog();
+        const normalized = normalizeFacility(created);
+        pushToast({
+          type: 'success',
+          title: `Đã thêm cơ sở ${normalized.shortName}`,
+          description: normalized.address,
+        });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể tạo cơ sở mới');
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [appendLog, pushToast]
+    [loadPublicCatalog, pushToast, reportApiError]
+  );
+
+  const updateFacility = useCallback(
+    async (
+      facilityId: string,
+      payload: UpdateFacilityPayload
+    ): Promise<Facility | null> => {
+      const fid = parseNumericId(facilityId);
+      if (!fid) return null;
+      setIsSyncing(true);
+      try {
+        const updated = await sportHubApi.updateFacility(fid, payload);
+        await loadPublicCatalog();
+        const normalized = normalizeFacility(updated);
+        pushToast({
+          type: 'success',
+          title: `Đã cập nhật cơ sở ${normalized.shortName}`,
+        });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể cập nhật cơ sở');
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [loadPublicCatalog, pushToast, reportApiError]
   );
 
   const addCourt = useCallback(
-    (court: Omit<Court, 'id'>): Court => {
-      const { role: actorRole, actor } = getManagerActor();
-      const newCourt: Court = {
-        ...court,
-        id: `c-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-      };
-      setCourts((prev) => [...prev, newCourt]);
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Thêm sân mới',
-        detail: `Tạo ${newCourt.name} (${newCourt.sport}) — ${formatVND(newCourt.pricing.normalRatePerHour)}/g`,
-        category: 'MANAGER',
-        facilityId: newCourt.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã thêm ${newCourt.name}`,
-        description: 'Sân mới đã xuất hiện trên lưới lịch đặt.',
-      });
-      return newCourt;
+    async (court: Omit<Court, 'id'>): Promise<Court | null> => {
+      const fid = parseNumericId(court.facilityId);
+      if (!fid) return null;
+
+      const childIds = (court.childCourtIds ?? [])
+        .map((id) => parseNumericId(id))
+        .filter((n): n is number => n !== null);
+      const isComposite = court.isComposite ?? childIds.length > 0;
+
+      setIsSyncing(true);
+      try {
+        const created = await sportHubApi.createCourt(fid, {
+          name: court.name.trim(),
+          sport_type: court.sport,
+          is_composite: isComposite,
+          child_court_ids: isComposite ? childIds : [],
+          status: court.status ?? 'ACTIVE',
+        });
+
+        // If custom pricing was provided, persist court-specific rules right away
+        if (court.pricing && court.pricing.normalRatePerHour > 0) {
+          const facility = facilities.find((f) => f.id === court.facilityId);
+          const openTime = facility?.openTime ?? '06:00';
+          const closeTime = facility?.closeTime ?? '23:00';
+          for (const dayType of ['WEEKDAY', 'WEEKEND'] as const) {
+            await sportHubApi
+              .createPricingRule(fid, {
+                name: `${created.name} — Giờ thường (${dayType})`,
+                sport_type: created.sport_type,
+                court_id: created.court_id,
+                day_type: dayType,
+                start_time: openTime,
+                end_time: '17:00',
+                price_per_hour: court.pricing.normalRatePerHour,
+                lighting_fee_per_hour: 0,
+                priority: 10,
+              })
+              .catch(() => {});
+            await sportHubApi
+              .createPricingRule(fid, {
+                name: `${created.name} — Giờ vàng (${dayType})`,
+                sport_type: created.sport_type,
+                court_id: created.court_id,
+                day_type: dayType,
+                start_time: '17:00',
+                end_time: '21:00',
+                price_per_hour: court.pricing.peakRatePerHour,
+                lighting_fee_per_hour: court.pricing.lightingSurchargePerHour,
+                priority: 10,
+              })
+              .catch(() => {});
+            if (closeTime > '21:00') {
+              await sportHubApi
+                .createPricingRule(fid, {
+                  name: `${created.name} — Giờ tối (${dayType})`,
+                  sport_type: created.sport_type,
+                  court_id: created.court_id,
+                  day_type: dayType,
+                  start_time: '21:00',
+                  end_time: closeTime,
+                  price_per_hour: court.pricing.normalRatePerHour,
+                  lighting_fee_per_hour: court.pricing.lightingSurchargePerHour,
+                  priority: 10,
+                })
+                .catch(() => {});
+            }
+          }
+        }
+
+        const catalog = await loadPublicCatalog();
+        await refreshTrackedAvailability();
+        const normalized =
+          catalog.courts.find((c) => c.id === String(created.court_id)) ??
+          normalizeCourt(created, fid, catalog.pricingRules);
+
+        pushToast({
+          type: 'success',
+          title: `Đã thêm ${normalized.name}`,
+          description: 'Sân mới đã lưu lên hệ thống và hiển thị trên lưới đặt sân.',
+        });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể thêm sân mới');
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [getManagerActor, appendLog, pushToast]
+    [facilities, loadPublicCatalog, refreshTrackedAvailability, pushToast, reportApiError]
+  );
+
+  const updateCourt = useCallback(
+    async (courtId: string, payload: UpdateCourtPayload): Promise<Court | null> => {
+      const cid = parseNumericId(courtId);
+      if (!cid) return null;
+      setIsSyncing(true);
+      try {
+        const updated = await sportHubApi.updateCourt(cid, payload);
+        const catalog = await loadPublicCatalog();
+        await refreshTrackedAvailability();
+        const normalized =
+          catalog.courts.find((c) => c.id === String(updated.court_id)) ?? null;
+        pushToast({
+          type: 'success',
+          title: `Đã cập nhật sân ${updated.name}`,
+        });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể cập nhật sân');
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [loadPublicCatalog, refreshTrackedAvailability, pushToast, reportApiError]
   );
 
   const addPromoCode = useCallback(
-    (promo: PromoCode): { ok: boolean; error?: string } => {
+    async (promo: PromoCode): Promise<{ ok: boolean; error?: string }> => {
       const normalizedCode = promo.code.trim().toUpperCase();
       if (!normalizedCode) {
         return { ok: false, error: 'Mã khuyến mãi không được để trống.' };
       }
-      if (promoCodes.some((p) => p.code.toUpperCase() === normalizedCode)) {
-        return { ok: false, error: `Mã ${normalizedCode} đã tồn tại.` };
+
+      setIsSyncing(true);
+      try {
+        await sportHubApi.createVoucher({
+          code: normalizedCode,
+          facility_id: promo.facilityId ? parseNumericId(promo.facilityId) : null,
+          name: promo.description.trim() || normalizedCode,
+          discount_type: promo.type,
+          discount_value: Math.round(promo.value),
+          max_discount: promo.maxDiscount ?? null,
+          min_order_value: promo.minAmount ?? 0,
+          usage_limit: promo.usageLimit ?? null,
+          valid_from: promo.validFrom ?? null,
+          valid_to: promo.validTo ?? null,
+          is_active: true,
+        });
+
+        const vouchers = await sportHubApi.listVouchers();
+        setPromoCodes(vouchers.map(normalizeVoucher));
+
+        pushToast({
+          type: 'success',
+          title: `Đã tạo mã ${normalizedCode}`,
+          description: promo.description,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể tạo mã giảm giá');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
       }
-      const nextPromo: PromoCode = { ...promo, code: normalizedCode };
-      const { role: actorRole, actor } = getManagerActor();
-      setPromoCodes((prev) => [nextPromo, ...prev]);
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Tạo mã khuyến mãi',
-        detail: `Mã ${nextPromo.code} (${nextPromo.type === 'PERCENT' ? `-${nextPromo.value}%` : `-${formatVND(nextPromo.value)}`}) — ${nextPromo.facilityId ? 'Theo chi nhánh' : 'Toàn hệ thống'}`,
-        category: nextPromo.facilityId ? 'MANAGER' : 'SYSTEM',
-        facilityId: nextPromo.facilityId,
-      });
-      pushToast({
-        type: 'success',
-        title: `Đã tạo mã ${nextPromo.code}`,
-        description: nextPromo.description,
-      });
-      return { ok: true };
     },
-    [promoCodes, getManagerActor, appendLog, pushToast]
+    [pushToast, reportApiError]
   );
 
   const removePromoCode = useCallback(
-    (code: string) => {
-      const target = promoCodes.find((p) => p.code === code);
-      const { role: actorRole, actor } = getManagerActor();
-      setPromoCodes((prev) => prev.filter((p) => p.code !== code));
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Xóa mã khuyến mãi',
-        detail: `Đã gỡ mã ${code}`,
-        category: target?.facilityId ? 'MANAGER' : 'SYSTEM',
-        facilityId: target?.facilityId,
-      });
-      pushToast({
-        type: 'info',
-        title: `Đã xóa mã ${code}`,
-      });
+    async (codeOrVoucherId: string): Promise<{ ok: boolean; error?: string }> => {
+      const target = promoCodes.find(
+        (p) =>
+          p.code.toUpperCase() === codeOrVoucherId.toUpperCase() ||
+          (p.voucherId != null && String(p.voucherId) === codeOrVoucherId)
+      );
+      const vid = target?.voucherId ?? parseNumericId(codeOrVoucherId);
+      if (!vid) {
+        return { ok: false, error: 'Không tìm thấy mã giảm giá cần xóa.' };
+      }
+
+      setIsSyncing(true);
+      try {
+        await sportHubApi.deleteVoucher(vid);
+        const vouchers = await sportHubApi.listVouchers();
+        setPromoCodes(vouchers.map(normalizeVoucher));
+
+        pushToast({
+          type: 'info',
+          title: `Đã vô hiệu hóa mã ${target?.code ?? `#${vid}`}`,
+        });
+        return { ok: true };
+      } catch (error) {
+        const msg = reportApiError(error, 'Không thể xóa mã giảm giá');
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncing(false);
+      }
     },
-    [promoCodes, getManagerActor, appendLog, pushToast]
+    [promoCodes, pushToast, reportApiError]
   );
+
+  const createPosProduct = useCallback(
+    async (
+      facilityId: string,
+      payload: CreatePosProductPayload
+    ): Promise<PosProduct | null> => {
+      const fid = parseNumericId(facilityId);
+      if (!fid) return null;
+      setIsSyncing(true);
+      try {
+        const created = await sportHubApi.createPosProduct(fid, payload);
+        await refreshFacilityPosProducts(fid);
+        const normalized = normalizePosProduct(created);
+        pushToast({ type: 'success', title: `Đã thêm sản phẩm ${normalized.name}` });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể thêm sản phẩm POS');
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [refreshFacilityPosProducts, pushToast, reportApiError]
+  );
+
+  const updatePosProduct = useCallback(
+    async (
+      productId: string,
+      payload: UpdatePosProductPayload
+    ): Promise<PosProduct | null> => {
+      const pid = parseNumericId(productId);
+      if (!pid) return null;
+      setIsSyncing(true);
+      try {
+        const updated = await sportHubApi.updatePosProduct(pid, payload);
+        await refreshFacilityPosProducts(updated.facility_id);
+        const normalized = normalizePosProduct(updated);
+        pushToast({ type: 'success', title: `Đã cập nhật ${normalized.name}` });
+        return normalized;
+      } catch (error) {
+        reportApiError(error, 'Không thể cập nhật sản phẩm POS');
+        return null;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [refreshFacilityPosProducts, pushToast, reportApiError]
+  );
+
+  // ---------------------------------------------------------------------------
+  // Local-only Admin UI Helpers (no backend write endpoints exist for these)
+  // ---------------------------------------------------------------------------
 
   const addStaffMember = useCallback(
     (member: Omit<StaffMember, 'id'>): StaffMember => {
-      const { role: actorRole, actor } = getManagerActor();
       const newMember: StaffMember = {
         ...member,
-        id: `st-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        id: `local-st-${Date.now()}`,
       };
       setStaffMembers((prev) => [newMember, ...prev]);
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Thêm nhân sự',
-        detail: `Tạo tài khoản ${newMember.name} (${ROLE_CONFIG[newMember.role].shortLabel})`,
-        category: newMember.role === 'SUPER_ADMIN' ? 'SYSTEM' : 'MANAGER',
-        facilityId: newMember.facilityId,
-      });
       pushToast({
-        type: 'success',
-        title: `Đã thêm nhân sự ${newMember.name}`,
-        description: ROLE_CONFIG[newMember.role].label,
+        type: 'info',
+        title: `Đã thêm tạm ${newMember.name}`,
+        description: 'Backend hiện chưa có API tạo nhân sự trực tiếp; danh sách đồng bộ từ GET /users.',
       });
       return newMember;
     },
-    [getManagerActor, appendLog, pushToast]
+    [pushToast]
   );
 
   const toggleStaffActive = useCallback(
@@ -1104,78 +2923,62 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       const target = staffMembers.find((s) => s.id === staffId);
       if (!target) return;
       const nextActive = !target.active;
-      const { role: actorRole, actor } = getManagerActor();
       setStaffMembers((prev) =>
         prev.map((s) => (s.id === staffId ? { ...s, active: nextActive } : s))
       );
-      appendLog({
-        role: actorRole,
-        actor,
-        action: nextActive ? 'Kích hoạt tài khoản nhân sự' : 'Tạm khóa tài khoản nhân sự',
-        detail: `${target.name} (${ROLE_CONFIG[target.role].shortLabel}) → ${nextActive ? 'Hoạt động' : 'Tạm khóa'}`,
-        category: target.role === 'SUPER_ADMIN' ? 'SYSTEM' : 'MANAGER',
-        facilityId: target.facilityId,
-      });
       pushToast({
-        type: nextActive ? 'success' : 'warning',
-        title: `${nextActive ? 'Đã kích hoạt' : 'Đã tạm khóa'}: ${target.name}`,
+        type: 'info',
+        title: `${nextActive ? 'Kích hoạt' : 'Tạm khóa'} (hiển thị cục bộ): ${target.name}`,
+        description: 'Backend hiện chưa có endpoint PATCH /users/{id}.',
       });
     },
-    [staffMembers, getManagerActor, appendLog, pushToast]
+    [staffMembers, pushToast]
   );
 
   const updateStaffRole = useCallback(
     (staffId: string, newRole: StaffRole, facilityId?: string) => {
       const target = staffMembers.find((s) => s.id === staffId);
       if (!target) return;
-      const { role: actorRole, actor } = getManagerActor();
       const nextFacilityId =
-        newRole === 'SUPER_ADMIN' ? undefined : facilityId ?? target.facilityId ?? 'fac-1';
+        newRole === 'SUPER_ADMIN'
+          ? undefined
+          : facilityId ?? target.facilityId ?? facilities[0]?.id ?? '1';
       setStaffMembers((prev) =>
         prev.map((s) =>
           s.id === staffId ? { ...s, role: newRole, facilityId: nextFacilityId } : s
         )
       );
-      appendLog({
-        role: actorRole,
-        actor,
-        action: 'Cập nhật vai trò nhân sự',
-        detail: `${target.name}: ${ROLE_CONFIG[target.role].shortLabel} → ${ROLE_CONFIG[newRole].shortLabel}`,
-        category: 'SYSTEM',
-        facilityId: nextFacilityId,
-      });
       pushToast({
-        type: 'success',
-        title: `Đã đổi vai trò ${target.name}`,
+        type: 'info',
+        title: `Đổi vai trò (hiển thị cục bộ): ${target.name}`,
         description: `Vai trò mới: ${ROLE_CONFIG[newRole].label}`,
       });
     },
-    [staffMembers, getManagerActor, appendLog, pushToast]
+    [staffMembers, facilities, pushToast]
   );
 
   const updateSystemPolicy = useCallback(
     (policy: Partial<SystemPolicy>) => {
       setSystemPolicy((prev) => ({ ...prev, ...policy }));
-      appendLog({
-        role: 'SUPER_ADMIN',
-        actor: 'Trần Minh Đức (Super Admin)',
-        action: 'Cập nhật chính sách hệ thống',
-        detail: `Cập nhật tham số đặt sân / hoàn cọc / giữ chỗ toàn hệ thống`,
-        category: 'SYSTEM',
-      });
       pushToast({
         type: 'success',
-        title: 'Đã lưu chính sách hệ thống',
-        description: 'Các quy tắc mới đã có hiệu lực trên toàn chuỗi cơ sở.',
+        title: 'Đã cập nhật tham số hiển thị',
+        description: 'Chính sách nghiệp vụ cốt lõi được máy chủ FastAPI bảo đảm.',
       });
     },
-    [appendLog, pushToast]
+    [pushToast]
   );
+
+  // ---------------------------------------------------------------------------
+  // Context Value
+  // ---------------------------------------------------------------------------
 
   const value = useMemo<SportHubContextValue>(
     () => ({
       role,
       roleConfig,
+      currentUser,
+      demoAccounts: DEMO_ACCOUNTS,
       setRole,
       activeTab,
       setActiveTab,
@@ -1183,13 +2986,22 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAssignedFacilityId,
       adminFacilityFilter,
       setAdminFacilityFilter,
+      isLoading,
+      isSyncing,
+      apiError,
+      refreshAllData,
+      availabilityMap,
+      fetchAvailabilityForDate,
       customerProfile,
       pendingGuestSelection,
       setPendingGuestSelection,
+      loginWithCredentials,
+      registerCustomer,
       loginAsCustomer,
       logoutToGuest,
       facilities,
       courts,
+      pricingRules,
       bookings,
       maintenanceBlocks,
       posProducts,
@@ -1200,11 +3012,21 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       toasts,
       pushToast,
       dismissToast,
+      revenueReport,
+      occupancyReport,
+      customerDebts,
+      refreshReports,
+      previewBookingPrice,
+      validateVoucherCode,
       createHoldBookings,
+      initiateBookingPayment,
+      pollPaymentStatus,
       confirmHoldBookings,
       releaseHoldBookings,
       cancelBooking,
       rescheduleBooking,
+      fetchBookingDetail,
+      fetchBookingInvoice,
       createWalkInBooking,
       checkInBooking,
       markNoShow,
@@ -1218,9 +3040,13 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       removeMaintenanceBlock,
       markRefundProcessed,
       addFacility,
+      updateFacility,
       addCourt,
+      updateCourt,
       addPromoCode,
       removePromoCode,
+      createPosProduct,
+      updatePosProduct,
       addStaffMember,
       toggleStaffActive,
       updateStaffRole,
@@ -1229,6 +3055,7 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     [
       role,
       roleConfig,
+      currentUser,
       setRole,
       activeTab,
       setActiveTab,
@@ -1236,12 +3063,21 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setAssignedFacilityId,
       adminFacilityFilter,
       setAdminFacilityFilter,
+      isLoading,
+      isSyncing,
+      apiError,
+      refreshAllData,
+      availabilityMap,
+      fetchAvailabilityForDate,
       customerProfile,
       pendingGuestSelection,
+      loginWithCredentials,
+      registerCustomer,
       loginAsCustomer,
       logoutToGuest,
       facilities,
       courts,
+      pricingRules,
       bookings,
       maintenanceBlocks,
       posProducts,
@@ -1252,11 +3088,21 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       toasts,
       pushToast,
       dismissToast,
+      revenueReport,
+      occupancyReport,
+      customerDebts,
+      refreshReports,
+      previewBookingPrice,
+      validateVoucherCode,
       createHoldBookings,
+      initiateBookingPayment,
+      pollPaymentStatus,
       confirmHoldBookings,
       releaseHoldBookings,
       cancelBooking,
       rescheduleBooking,
+      fetchBookingDetail,
+      fetchBookingInvoice,
       createWalkInBooking,
       checkInBooking,
       markNoShow,
@@ -1270,9 +3116,13 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       removeMaintenanceBlock,
       markRefundProcessed,
       addFacility,
+      updateFacility,
       addCourt,
+      updateCourt,
       addPromoCode,
       removePromoCode,
+      createPosProduct,
+      updatePosProduct,
       addStaffMember,
       toggleStaffActive,
       updateStaffRole,

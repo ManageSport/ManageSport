@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Clock, Flame, Lightbulb, Link2, Radio, Wrench } from 'lucide-react';
+import type { ApiAvailabilityResponse } from '../../services/sportHubApi';
 import type { Booking, Court, MaintenanceBlock } from '../../types';
 import {
   formatSlotRange,
@@ -27,6 +28,7 @@ interface TimeSlotMatrixProps {
   allCourts: Court[];
   bookings: Booking[];
   maintenanceBlocks: MaintenanceBlock[];
+  availability?: ApiAvailabilityResponse | null;
   // Customer selection
   selection?: CustomerSelection | null;
   onSelectSlot?: (court: Court, slot: number) => void;
@@ -46,6 +48,7 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
   allCourts,
   bookings,
   maintenanceBlocks,
+  availability,
   selection,
   onSelectSlot,
   selectedBookingId,
@@ -255,7 +258,8 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                         slot,
                         allCourts,
                         bookings,
-                        maintenanceBlocks
+                        maintenanceBlocks,
+                        availability
                       );
 
                       const isSelectedByCustomer =
@@ -288,8 +292,30 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                       const baseClasses =
                         'relative flex h-16 shrink-0 flex-col items-center justify-center border-r border-slate-200/70 p-1 text-center transition-all select-none';
 
+                      // 0. PAST (Đã qua giờ)
+                      if (cell.status === 'PAST') {
+                        return (
+                          <div
+                            key={slot}
+                            style={{ width: SLOT_WIDTH_PX }}
+                            aria-disabled="true"
+                            title={
+                              cell.reason ||
+                              `${court.name} • ${slotToTime(slot)} – ${slotToTime(slot + 1)} (Đã qua giờ)`
+                            }
+                            className={`${baseClasses} cursor-not-allowed bg-slate-100/80 text-slate-400`}
+                          >
+                            <span className="text-[9px] font-medium opacity-75">Đã qua</span>
+                          </div>
+                        );
+                      }
+
                       // 1. AVAILABLE
                       if (cell.status === 'AVAILABLE') {
+                        const priceHint =
+                          cell.price != null && cell.price > 0
+                            ? ` • ${formatVND(cell.price)}`
+                            : '';
                         return (
                           <button
                             key={slot}
@@ -305,7 +331,7 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                             title={
                               isPreviewLockedBySelection
                                 ? `Sẽ tự động khóa khi đặt ${selectionCourt?.name}`
-                                : `${court.name} • ${slotToTime(slot)} – ${slotToTime(slot + 1)} (Trống)`
+                                : `${court.name} • ${slotToTime(slot)} – ${slotToTime(slot + 1)} (Trống${priceHint})`
                             }
                             className={`${baseClasses} ${
                               isSelectedByCustomer
@@ -337,6 +363,8 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
 
                       // 2. UNAVAILABLE (Locked by Parent/Child)
                       if (cell.status === 'UNAVAILABLE') {
+                        const blockerLabel =
+                          cell.blockedByCourtName || cell.reason || 'Sân liên kết đang bận';
                         return (
                           <div
                             key={slot}
@@ -347,11 +375,11 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                               setHoveredLink({
                                 courtIds: ids,
                                 slot,
-                                label: `${court.name} (${slotToTime(slot)}) bị khóa do ${cell.blockedByCourtName} đang có lịch`,
+                                label: `${court.name} (${slotToTime(slot)}) bị khóa do ${blockerLabel}`,
                               });
                             }}
                             onMouseLeave={() => setHoveredLink(null)}
-                            title={`Bị khóa do ${cell.blockedByCourtName} đang bận`}
+                            title={`Bị khóa do ${blockerLabel}`}
                             className={`${baseClasses} cursor-not-allowed ${
                               isCellHighlighted
                                 ? 'slot-hatch-highlight ring-2 ring-inset ring-blue-500'
@@ -360,7 +388,9 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                           >
                             <Link2 className="h-3 w-3 text-slate-600" />
                             <span className="mt-0.5 line-clamp-1 text-[9px] font-bold text-slate-700">
-                              {cell.blockedByCourtName?.replace('Sân ', '')}
+                              {cell.blockedByCourtName
+                                ? cell.blockedByCourtName.replace('Sân ', '')
+                                : 'Khóa ghép'}
                             </span>
                           </div>
                         );
@@ -368,11 +398,12 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
 
                       // 3. MAINTENANCE / EVENT
                       if (cell.status === 'MAINTENANCE') {
+                        const maintReason = cell.maintenance?.reason || cell.reason || 'Đang khóa sân';
                         return (
                           <div
                             key={slot}
                             style={{ width: SLOT_WIDTH_PX }}
-                            title={`${cell.maintenance?.type === 'EVENT' ? 'Sự kiện' : 'Bảo trì'}: ${cell.maintenance?.reason}`}
+                            title={`${cell.maintenance?.type === 'EVENT' ? 'Sự kiện' : 'Bảo trì'}: ${maintReason}`}
                             className={`${baseClasses} cursor-not-allowed bg-[#FEE2E2] text-rose-800`}
                           >
                             <Wrench className="h-3 w-3 text-rose-600" />
@@ -385,6 +416,9 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
 
                       // 4. HOLDING (#F59E0B)
                       if (cell.status === 'HOLDING') {
+                        const holdTitle = cell.booking
+                          ? `Đang giữ chỗ 10p • ${cell.booking.customerName} (${formatSlotRange(cell.booking.startSlot, cell.booking.slotCount)})`
+                          : `Đang giữ chỗ • ${slotToTime(slot)} – ${slotToTime(slot + 1)}`;
                         return (
                           <button
                             key={slot}
@@ -395,14 +429,16 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                               cell.booking &&
                               onStaffBookingClick?.(cell.booking)
                             }
-                            title={`Đang giữ chỗ 10p • ${cell.booking?.customerName} (${formatSlotRange(cell.booking!.startSlot, cell.booking!.slotCount)})`}
+                            title={holdTitle}
                             className={`${baseClasses} bg-[#F59E0B] text-white ${
-                              mode === 'STAFF' ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
+                              mode === 'STAFF' && cell.booking
+                                ? 'cursor-pointer hover:brightness-95'
+                                : 'cursor-default'
                             } ${isCellHighlighted ? 'ring-2 ring-inset ring-white' : ''}`}
                           >
                             <Clock className="h-3.5 w-3.5" />
                             <span className="mt-0.5 line-clamp-1 text-[9px] font-bold">
-                              {isBookingStart ? 'Giữ 10p' : '•••'}
+                              {cell.booking ? (isBookingStart ? 'Giữ 10p' : '•••') : 'Giữ chỗ'}
                             </span>
                           </button>
                         );
@@ -410,6 +446,9 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
 
                       // 5. CHECKED_IN (#059669 + Live Badge)
                       if (cell.status === 'CHECKED_IN') {
+                        const liveTitle = cell.booking
+                          ? `Đang chơi (Live) • ${cell.booking.customerName} (${formatSlotRange(cell.booking.startSlot, cell.booking.slotCount)})`
+                          : `Đang chơi (Live) • ${slotToTime(slot)} – ${slotToTime(slot + 1)}`;
                         return (
                           <button
                             key={slot}
@@ -420,9 +459,11 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                               cell.booking &&
                               onStaffBookingClick?.(cell.booking)
                             }
-                            title={`Đang chơi (Live) • ${cell.booking?.customerName} (${formatSlotRange(cell.booking!.startSlot, cell.booking!.slotCount)})`}
+                            title={liveTitle}
                             className={`${baseClasses} bg-[#059669] text-white ${
-                              mode === 'STAFF' ? 'cursor-pointer hover:bg-emerald-700' : 'cursor-default'
+                              mode === 'STAFF' && cell.booking
+                                ? 'cursor-pointer hover:bg-emerald-700'
+                                : 'cursor-default'
                             } ${
                               isSelectedStaffBooking
                                 ? 'ring-2 ring-inset ring-yellow-300'
@@ -431,14 +472,14 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                                   : ''
                             }`}
                           >
-                            {isBookingStart ? (
+                            {isBookingStart && cell.booking ? (
                               <>
                                 <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-950/40 px-1.5 py-0.5 text-[9px] font-extrabold tracking-wide text-emerald-100">
                                   <Radio className="h-2.5 w-2.5 animate-pulse text-emerald-300" />
                                   LIVE
                                 </span>
                                 <span className="mt-0.5 line-clamp-1 w-full px-0.5 text-[9px] font-semibold">
-                                  {cell.booking?.customerName}
+                                  {cell.booking.customerName}
                                 </span>
                               </>
                             ) : (
@@ -451,6 +492,9 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                       }
 
                       // 6. BOOKED / CONFIRMED (#3B82F6)
+                      const bookedTitle = cell.booking
+                        ? `Đã đặt • ${cell.booking.customerName} (${formatSlotRange(cell.booking.startSlot, cell.booking.slotCount)})`
+                        : `Đã đặt • ${slotToTime(slot)} – ${slotToTime(slot + 1)}`;
                       return (
                         <button
                           key={slot}
@@ -461,9 +505,11 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                             cell.booking &&
                             onStaffBookingClick?.(cell.booking)
                           }
-                          title={`Đã đặt • ${cell.booking?.customerName} (${formatSlotRange(cell.booking!.startSlot, cell.booking!.slotCount)})`}
+                          title={bookedTitle}
                           className={`${baseClasses} bg-[#3B82F6] text-white ${
-                            mode === 'STAFF' ? 'cursor-pointer hover:bg-blue-600' : 'cursor-default'
+                            mode === 'STAFF' && cell.booking
+                              ? 'cursor-pointer hover:bg-blue-600'
+                              : 'cursor-default'
                           } ${
                             isSelectedStaffBooking
                               ? 'ring-2 ring-inset ring-yellow-300'
@@ -472,17 +518,19 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                                 : ''
                           }`}
                         >
-                          {isBookingStart ? (
+                          {isBookingStart && cell.booking ? (
                             <>
                               <span className="text-[9px] font-bold uppercase opacity-90">
-                                {cell.booking?.isMine ? 'Của bạn' : 'Đã đặt'}
+                                {cell.booking.isMine ? 'Của bạn' : 'Đã đặt'}
                               </span>
                               <span className="mt-0.5 line-clamp-1 w-full px-0.5 text-[9px] font-medium">
-                                {cell.booking?.customerName}
+                                {cell.booking.customerName}
                               </span>
                             </>
                           ) : (
-                            <span className="text-[9px] opacity-80">Đã đặt</span>
+                            <span className="text-[9px] opacity-85">
+                              {cell.booking?.isMine ? 'Của bạn' : 'Đã đặt'}
+                            </span>
                           )}
                         </button>
                       );

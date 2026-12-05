@@ -1,8 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  Check,
+  Edit3,
   Globe,
   LayoutGrid,
   Link2,
+  Loader2,
   Lock,
   Plus,
   Save,
@@ -11,9 +15,11 @@ import {
   Tag,
   Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
 import { useSportHub } from '../../context/SportHubContext';
-import type { CourtPricing, SportType } from '../../types';
+import type { ApiCourtStatus } from '../../services/sportHubApi';
+import type { Court, CourtPricing, SportType } from '../../types';
 import {
   formatDateVN,
   formatSlotRange,
@@ -33,6 +39,12 @@ type SubTab = 'COURTS' | 'PRICING' | 'VOUCHERS' | 'BLOCKS';
 
 const SPORT_OPTIONS: SportType[] = ['FOOTBALL', 'BADMINTON', 'PICKLEBALL', 'TENNIS'];
 
+const COURT_STATUS_OPTIONS: Array<{ value: ApiCourtStatus; label: string; badgeClass: string }> = [
+  { value: 'ACTIVE', label: 'Hoạt động', badgeClass: 'bg-emerald-100 text-emerald-800' },
+  { value: 'MAINTENANCE', label: 'Bảo trì', badgeClass: 'bg-amber-100 text-amber-800' },
+  { value: 'INACTIVE', label: 'Tạm ngưng', badgeClass: 'bg-slate-200 text-slate-700' },
+];
+
 export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
   effectiveFacilityId,
 }) => {
@@ -45,6 +57,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
     promoCodes,
     maintenanceBlocks,
     addCourt,
+    updateCourt,
     updateCourtPricing,
     addPromoCode,
     removePromoCode,
@@ -82,10 +95,10 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
     );
   }, [promoCodes, effectiveFacilityId]);
 
-  // --- Sub-tab 1: Add Court state ---
-  const defaultTargetFacilityId =
-    effectiveFacilityId === 'ALL' ? facilities[0]?.id ?? 'fac-1' : effectiveFacilityId;
-  const [newCourtFacilityId, setNewCourtFacilityId] = useState<string>(defaultTargetFacilityId);
+  // --- Sub-tab 1: Add & Edit Court state ---
+  const [newCourtFacilityId, setNewCourtFacilityId] = useState<string>(
+    effectiveFacilityId === 'ALL' ? facilities[0]?.id ?? '' : effectiveFacilityId
+  );
   const [newCourtName, setNewCourtName] = useState('');
   const [newCourtSport, setNewCourtSport] = useState<SportType>('PICKLEBALL');
   const [newCourtSurface, setNewCourtSurface] = useState('Sân Acrylic chuẩn thi đấu');
@@ -93,9 +106,21 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
   const [newNormalRate, setNewNormalRate] = useState(140000);
   const [newPeakRate, setNewPeakRate] = useState(200000);
   const [newLightingRate, setNewLightingRate] = useState(30000);
+  const [isAddingCourt, setIsAddingCourt] = useState(false);
+  const [courtError, setCourtError] = useState<string | null>(null);
+
+  // Inline edit court state
+  const [editingCourtId, setEditingCourtId] = useState<string | null>(null);
+  const [editCourtName, setEditCourtName] = useState('');
+  const [editCourtStatus, setEditCourtStatus] = useState<ApiCourtStatus>('ACTIVE');
+  const [updatingCourtId, setUpdatingCourtId] = useState<string | null>(null);
 
   const resolvedNewCourtFacilityId =
-    effectiveFacilityId === 'ALL' ? newCourtFacilityId : effectiveFacilityId;
+    effectiveFacilityId === 'ALL'
+      ? facilities.some((f) => f.id === newCourtFacilityId)
+        ? newCourtFacilityId
+        : facilities[0]?.id ?? ''
+      : effectiveFacilityId;
 
   const parentCourtCandidates = useMemo(
     () =>
@@ -105,27 +130,81 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
     [courts, resolvedNewCourtFacilityId]
   );
 
-  const handleAddCourt = (e: React.FormEvent) => {
+  const handleAddCourt = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCourtName.trim()) return;
-    addCourt({
-      facilityId: resolvedNewCourtFacilityId,
-      name: newCourtName.trim(),
-      sport: newCourtSport,
-      surfaceLabel: newCourtSurface.trim() || 'Mặt sân tiêu chuẩn',
-      parentCourtId: newCourtParentId || undefined,
-      pricing: {
-        normalRatePerHour: Math.max(0, newNormalRate),
-        peakRatePerHour: Math.max(0, newPeakRate),
-        lightingSurchargePerHour: Math.max(0, newLightingRate),
-      },
-    });
-    setNewCourtName('');
-    setNewCourtParentId('');
+    if (!newCourtName.trim() || !resolvedNewCourtFacilityId || isAddingCourt) return;
+    setCourtError(null);
+    setIsAddingCourt(true);
+    try {
+      const created = await addCourt({
+        facilityId: resolvedNewCourtFacilityId,
+        name: newCourtName.trim(),
+        sport: newCourtSport,
+        surfaceLabel: newCourtSurface.trim() || 'Mặt sân tiêu chuẩn',
+        parentCourtId: newCourtParentId || undefined,
+        pricing: {
+          normalRatePerHour: Math.max(0, newNormalRate),
+          peakRatePerHour: Math.max(0, newPeakRate),
+          lightingSurchargePerHour: Math.max(0, newLightingRate),
+        },
+      });
+      if (!created) {
+        setCourtError(
+          'Không thể tạo sân mới. Vui lòng kiểm tra quyền truy cập (403) hoặc trùng tên sân (409).'
+        );
+        return;
+      }
+      setNewCourtName('');
+      setNewCourtParentId('');
+    } finally {
+      setIsAddingCourt(false);
+    }
+  };
+
+  const startEditCourt = (court: Court) => {
+    setCourtError(null);
+    setEditingCourtId(court.id);
+    setEditCourtName(court.name);
+    setEditCourtStatus(court.status ?? 'ACTIVE');
+  };
+
+  const handleSaveCourtEdit = async (courtId: string) => {
+    if (!editCourtName.trim() || updatingCourtId !== null) return;
+    setCourtError(null);
+    setUpdatingCourtId(courtId);
+    try {
+      const updated = await updateCourt(courtId, {
+        name: editCourtName.trim(),
+        status: editCourtStatus,
+      });
+      if (!updated) {
+        setCourtError('Không thể cập nhật thông tin sân. Kiểm tra quyền (403) hoặc trùng tên.');
+        return;
+      }
+      setEditingCourtId(null);
+    } finally {
+      setUpdatingCourtId(null);
+    }
+  };
+
+  const handleQuickCourtStatus = async (court: Court, nextStatus: ApiCourtStatus) => {
+    if (updatingCourtId !== null || (court.status ?? 'ACTIVE') === nextStatus) return;
+    setCourtError(null);
+    setUpdatingCourtId(court.id);
+    try {
+      const updated = await updateCourt(court.id, { status: nextStatus });
+      if (!updated) {
+        setCourtError('Không thể cập nhật trạng thái sân.');
+      }
+    } finally {
+      setUpdatingCourtId(null);
+    }
   };
 
   // --- Sub-tab 2: Dynamic Pricing state ---
   const [editingPricing, setEditingPricing] = useState<Record<string, CourtPricing>>({});
+  const [savingPricingCourtId, setSavingPricingCourtId] = useState<string | null>(null);
+  const [pricingError, setPricingError] = useState<string | null>(null);
 
   const getDraftPricing = (courtId: string, fallback: CourtPricing): CourtPricing =>
     editingPricing[courtId] ?? fallback;
@@ -136,6 +215,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
     field: keyof CourtPricing,
     value: number
   ) => {
+    setPricingError(null);
     const current = getDraftPricing(courtId, fallback);
     setEditingPricing((prev) => ({
       ...prev,
@@ -143,14 +223,27 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
     }));
   };
 
-  const handleSavePricing = (courtId: string, fallback: CourtPricing) => {
+  const handleSavePricing = async (courtId: string, fallback: CourtPricing) => {
+    if (savingPricingCourtId !== null) return;
     const draft = getDraftPricing(courtId, fallback);
-    updateCourtPricing(courtId, draft);
-    setEditingPricing((prev) => {
-      const next = { ...prev };
-      delete next[courtId];
-      return next;
-    });
+    setPricingError(null);
+    setSavingPricingCourtId(courtId);
+    try {
+      const res = await updateCourtPricing(courtId, draft);
+      if (!res.ok) {
+        setPricingError(
+          res.error || 'Không thể lưu bảng giá (xung đột khung giờ quy tắc giá hoặc không đủ quyền).'
+        );
+        return;
+      }
+      setEditingPricing((prev) => {
+        const next = { ...prev };
+        delete next[courtId];
+        return next;
+      });
+    } finally {
+      setSavingPricingCourtId(null);
+    }
   };
 
   // --- Sub-tab 3: Vouchers state ---
@@ -163,9 +256,12 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
     isSuperAdmin ? 'GLOBAL' : assignedFacilityId
   );
   const [promoError, setPromoError] = useState('');
+  const [isAddingPromo, setIsAddingPromo] = useState(false);
+  const [deletingPromoCode, setDeletingPromoCode] = useState<string | null>(null);
 
-  const handleAddPromo = (e: React.FormEvent) => {
+  const handleAddPromo = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAddingPromo) return;
     setPromoError('');
     const targetFacilityId = isSuperAdmin
       ? promoScope === 'GLOBAL'
@@ -173,20 +269,39 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
         : promoScope
       : assignedFacilityId;
 
-    const res = addPromoCode({
-      code: promoCodeInput.trim().toUpperCase(),
-      description: promoDescInput.trim() || 'Ưu đãi đặt sân trực tuyến',
-      type: promoType,
-      value: Math.max(1, promoValue),
-      minAmount: promoMinAmount > 0 ? promoMinAmount : undefined,
-      facilityId: targetFacilityId,
-    });
-    if (!res.ok) {
-      setPromoError(res.error || 'Không thể tạo mã khuyến mãi.');
-      return;
+    setIsAddingPromo(true);
+    try {
+      const res = await addPromoCode({
+        code: promoCodeInput.trim().toUpperCase(),
+        description: promoDescInput.trim() || 'Ưu đãi đặt sân trực tuyến',
+        type: promoType,
+        value: Math.max(1, promoValue),
+        minAmount: promoMinAmount > 0 ? promoMinAmount : undefined,
+        facilityId: targetFacilityId,
+      });
+      if (!res.ok) {
+        setPromoError(res.error || 'Không thể tạo mã khuyến mãi.');
+        return;
+      }
+      setPromoCodeInput('');
+      setPromoDescInput('');
+    } finally {
+      setIsAddingPromo(false);
     }
-    setPromoCodeInput('');
-    setPromoDescInput('');
+  };
+
+  const handleRemovePromo = async (code: string) => {
+    if (deletingPromoCode !== null) return;
+    setPromoError('');
+    setDeletingPromoCode(code);
+    try {
+      const res = await removePromoCode(code);
+      if (!res.ok) {
+        setPromoError(res.error || 'Không thể xóa mã khuyến mãi.');
+      }
+    } finally {
+      setDeletingPromoCode(null);
+    }
   };
 
   // --- Sub-tab 4: Court Blocks state ---
@@ -196,26 +311,57 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
   const [lockSlotCount, setLockSlotCount] = useState(3);
   const [lockType, setLockType] = useState<'MAINTENANCE' | 'EVENT'>('MAINTENANCE');
   const [lockReason, setLockReason] = useState('Bảo dưỡng mặt sân định kỳ');
+  const [isCreatingBlock, setIsCreatingBlock] = useState(false);
+  const [deletingBlockId, setDeletingBlockId] = useState<string | null>(null);
+  const [blockError, setBlockError] = useState<string | null>(null);
 
   const activeLockCourtId =
     scopedCourts.some((c) => c.id === lockCourtId)
       ? lockCourtId
       : scopedCourts[0]?.id ?? '';
 
-  const handleCreateLock = (e: React.FormEvent) => {
+  const handleCreateLock = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingBlock) return;
     const court = scopedCourts.find((c) => c.id === activeLockCourtId);
     if (!court) return;
-    addMaintenanceBlock({
-      facilityId: court.facilityId,
-      courtId: court.id,
-      date: lockDate,
-      startSlot: lockStartSlot,
-      slotCount: lockSlotCount,
-      type: lockType,
-      reason: lockReason.trim() || 'Khóa sân nội bộ',
-    });
-    setLockReason('');
+    setBlockError(null);
+    setIsCreatingBlock(true);
+    try {
+      const res = await addMaintenanceBlock({
+        facilityId: court.facilityId,
+        courtId: court.id,
+        date: lockDate,
+        startSlot: lockStartSlot,
+        slotCount: lockSlotCount,
+        type: lockType,
+        reason: lockReason.trim() || 'Khóa sân nội bộ',
+      });
+      if (!res.ok) {
+        setBlockError(
+          res.error ||
+            'Không thể tạo lịch khóa sân (xung đột với lịch đặt sân hiện có hoặc không có quyền).'
+        );
+        return;
+      }
+      setLockReason('');
+    } finally {
+      setIsCreatingBlock(false);
+    }
+  };
+
+  const handleRemoveBlock = async (blockId: string) => {
+    if (deletingBlockId !== null) return;
+    setBlockError(null);
+    setDeletingBlockId(blockId);
+    try {
+      const res = await removeMaintenanceBlock(blockId);
+      if (!res.ok) {
+        setBlockError(res.error || 'Không thể mở khóa khung giờ này.');
+      }
+    } finally {
+      setDeletingBlockId(null);
+    }
   };
 
   if (!roleConfig.canManagePricingAndCourts) {
@@ -284,7 +430,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           {/* Add Court Form */}
           <form
-            onSubmit={handleAddCourt}
+            onSubmit={(e) => void handleAddCourt(e)}
             className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-xs lg:col-span-4"
           >
             <div>
@@ -294,11 +440,18 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               </p>
             </div>
 
+            {courtError && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 font-semibold text-rose-700">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{courtError}</span>
+              </div>
+            )}
+
             {effectiveFacilityId === 'ALL' && isSuperAdmin && (
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Thuộc cơ sở</label>
                 <select
-                  value={newCourtFacilityId}
+                  value={resolvedNewCourtFacilityId}
                   onChange={(e) => {
                     setNewCourtFacilityId(e.target.value);
                     setNewCourtParentId('');
@@ -319,10 +472,11 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <input
                 type="text"
                 required
+                disabled={isAddingCourt}
                 value={newCourtName}
                 onChange={(e) => setNewCourtName(e.target.value)}
                 placeholder="VD: Pickleball P4, Sân 5C..."
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-medium text-slate-900 outline-none focus:border-blue-500"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-medium text-slate-900 outline-none focus:border-blue-500 disabled:bg-slate-50"
               />
             </div>
 
@@ -330,6 +484,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Bộ môn</label>
                 <select
+                  disabled={isAddingCourt}
                   value={newCourtSport}
                   onChange={(e) => setNewCourtSport(e.target.value as SportType)}
                   className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -346,6 +501,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                   Sân ghép cha (tuỳ chọn)
                 </label>
                 <select
+                  disabled={isAddingCourt}
                   value={newCourtParentId}
                   onChange={(e) => setNewCourtParentId(e.target.value)}
                   className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -364,6 +520,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <label className="mb-1 block font-semibold text-slate-600">Mô tả mặt sân</label>
               <input
                 type="text"
+                disabled={isAddingCourt}
                 value={newCourtSurface}
                 onChange={(e) => setNewCourtSurface(e.target.value)}
                 placeholder="VD: Cỏ nhân tạo FIFA, Thảm Yonex..."
@@ -377,6 +534,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 <input
                   type="number"
                   step={10000}
+                  disabled={isAddingCourt}
                   value={newNormalRate}
                   onChange={(e) => setNewNormalRate(Number(e.target.value))}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2 py-2 font-semibold text-slate-900"
@@ -387,6 +545,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 <input
                   type="number"
                   step={10000}
+                  disabled={isAddingCourt}
                   value={newPeakRate}
                   onChange={(e) => setNewPeakRate(Number(e.target.value))}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2 py-2 font-semibold text-amber-800"
@@ -397,6 +556,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 <input
                   type="number"
                   step={10000}
+                  disabled={isAddingCourt}
                   value={newLightingRate}
                   onChange={(e) => setNewLightingRate(Number(e.target.value))}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2 py-2 font-semibold text-blue-800"
@@ -406,10 +566,20 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
 
             <button
               type="submit"
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-700"
+              disabled={isAddingCourt || !resolvedNewCourtFacilityId}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <Plus className="h-4 w-4" />
-              Tạo sân mới
+              {isAddingCourt ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Đang tạo sân...
+                </>
+              ) : (
+                <>
+                  <Plus className="h-4 w-4" />
+                  Tạo sân mới
+                </>
+              )}
             </button>
           </form>
 
@@ -419,8 +589,8 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               Danh sách sân trong phạm vi ({scopedCourts.length} sân)
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Hiển thị trạng thái liên kết sân ghép (sân cha ↔ sân con) để kiểm soát tự động khóa
-              trùng lịch
+              Hiển thị trạng thái liên kết sân ghép (sân cha ↔ sân con) và hỗ trợ sửa tên / chuyển
+              trạng thái trực tiếp
             </p>
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -433,6 +603,12 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 const childCourts = c.childCourtIds?.length
                   ? courts.filter((ch) => c.childCourtIds?.includes(ch.id))
                   : [];
+                const isEditing = editingCourtId === c.id;
+                const isUpdatingThis = updatingCourtId === c.id;
+                const currentStatus = (c.status ?? 'ACTIVE') as ApiCourtStatus;
+                const statusMeta =
+                  COURT_STATUS_OPTIONS.find((opt) => opt.value === currentStatus) ??
+                  COURT_STATUS_OPTIONS[0];
 
                 return (
                   <div
@@ -440,17 +616,90 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                     className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/60 p-4 text-xs"
                   >
                     <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <p className="text-sm font-extrabold text-slate-900">{c.name}</p>
-                          <p className="text-[11px] text-slate-500">{c.surfaceLabel}</p>
+                      {isEditing ? (
+                        <div className="space-y-2 rounded-lg border border-blue-200 bg-white p-2.5">
+                          <input
+                            type="text"
+                            value={editCourtName}
+                            disabled={isUpdatingThis}
+                            onChange={(e) => setEditCourtName(e.target.value)}
+                            className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-bold text-slate-900 outline-none focus:border-blue-500"
+                          />
+                          <div className="flex items-center justify-between gap-2">
+                            <select
+                              value={editCourtStatus}
+                              disabled={isUpdatingThis}
+                              onChange={(e) =>
+                                setEditCourtStatus(e.target.value as ApiCourtStatus)
+                              }
+                              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-800"
+                            >
+                              {COURT_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isUpdatingThis}
+                                onClick={() => setEditingCourtId(null)}
+                                className="rounded-lg border border-slate-200 p-1 text-slate-500 hover:bg-slate-100"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUpdatingThis || !editCourtName.trim()}
+                                onClick={() => void handleSaveCourtEdit(c.id)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-blue-700 disabled:opacity-60"
+                              >
+                                {isUpdatingThis ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Check className="h-3 w-3" />
+                                )}
+                                Lưu
+                              </button>
+                            </div>
+                          </div>
                         </div>
-                        <span
-                          className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${sm.badgeBg} ${sm.badgeText}`}
-                        >
-                          {sm.label}
-                        </span>
-                      </div>
+                      ) : (
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <p className="text-sm font-extrabold text-slate-900">{c.name}</p>
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${statusMeta.badgeClass}`}
+                              >
+                                {statusMeta.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500">{c.surfaceLabel}</p>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <span
+                              className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${sm.badgeBg} ${sm.badgeText}`}
+                            >
+                              {sm.label}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={updatingCourtId !== null}
+                              title="Chỉnh sửa tên hoặc trạng thái sân"
+                              onClick={() => startEditCourt(c)}
+                              className="rounded-md border border-slate-200 bg-white p-1 text-slate-500 hover:border-blue-300 hover:text-blue-700 disabled:opacity-50"
+                            >
+                              {isUpdatingThis ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Edit3 className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       {effectiveFacilityId === 'ALL' && fac && (
                         <p className="mt-1.5 text-[11px] font-semibold text-blue-700">
@@ -473,6 +722,27 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                               Sân con của {parentCourt.name}
                             </span>
                           )}
+                        </div>
+                      )}
+
+                      {/* Quick status toggle pills */}
+                      {!isEditing && (
+                        <div className="mt-2.5 flex items-center gap-1">
+                          {COURT_STATUS_OPTIONS.map((opt) => (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              disabled={updatingCourtId !== null || currentStatus === opt.value}
+                              onClick={() => void handleQuickCourtStatus(c, opt.value)}
+                              className={`rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
+                                currentStatus === opt.value
+                                  ? 'bg-slate-900 text-white'
+                                  : 'bg-white text-slate-500 ring-1 ring-slate-200 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -518,6 +788,20 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
             </p>
           </div>
 
+          {pricingError && (
+            <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="flex-1">{pricingError}</span>
+              <button
+                type="button"
+                onClick={() => setPricingError(null)}
+                className="text-rose-500 hover:text-rose-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[740px] text-left text-xs">
               <thead>
@@ -534,6 +818,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 {scopedCourts.map((c) => {
                   const draft = getDraftPricing(c.id, c.pricing);
                   const isDirty = Boolean(editingPricing[c.id]);
+                  const isSavingThis = savingPricingCourtId === c.id;
                   const sm = SPORT_META[c.sport];
                   const fac = facilities.find((f) => f.id === c.facilityId);
                   return (
@@ -556,6 +841,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                         <input
                           type="number"
                           step={10000}
+                          disabled={isSavingThis}
                           value={draft.normalRatePerHour}
                           onChange={(e) =>
                             handlePricingChange(
@@ -572,6 +858,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                         <input
                           type="number"
                           step={10000}
+                          disabled={isSavingThis}
                           value={draft.peakRatePerHour}
                           onChange={(e) =>
                             handlePricingChange(
@@ -588,6 +875,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                         <input
                           type="number"
                           step={10000}
+                          disabled={isSavingThis}
                           value={draft.lightingSurchargePerHour}
                           onChange={(e) =>
                             handlePricingChange(
@@ -603,12 +891,21 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                       <td className="py-2.5 pl-3 text-right">
                         <button
                           type="button"
-                          disabled={!isDirty}
-                          onClick={() => handleSavePricing(c.id, c.pricing)}
+                          disabled={!isDirty || savingPricingCourtId !== null}
+                          onClick={() => void handleSavePricing(c.id, c.pricing)}
                           className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-400"
                         >
-                          <Save className="h-3.5 w-3.5" />
-                          Lưu giá
+                          {isSavingThis ? (
+                            <>
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              Đang lưu...
+                            </>
+                          ) : (
+                            <>
+                              <Save className="h-3.5 w-3.5" />
+                              Lưu giá
+                            </>
+                          )}
                         </button>
                       </td>
                     </tr>
@@ -625,7 +922,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           {/* Create Voucher Form */}
           <form
-            onSubmit={handleAddPromo}
+            onSubmit={(e) => void handleAddPromo(e)}
             className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-xs lg:col-span-5"
           >
             <div>
@@ -638,9 +935,10 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
             </div>
 
             {promoError && (
-              <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 font-semibold text-rose-700">
-                {promoError}
-              </p>
+              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 font-semibold text-rose-700">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{promoError}</span>
+              </div>
             )}
 
             <div className="grid grid-cols-2 gap-2.5">
@@ -649,6 +947,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 <input
                   type="text"
                   required
+                  disabled={isAddingPromo}
                   value={promoCodeInput}
                   onChange={(e) => setPromoCodeInput(e.target.value.toUpperCase())}
                   placeholder="VD: MORNING20"
@@ -659,6 +958,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 <label className="mb-1 block font-semibold text-slate-600">Phạm vi áp dụng</label>
                 {isSuperAdmin ? (
                   <select
+                    disabled={isAddingPromo}
                     value={promoScope}
                     onChange={(e) => setPromoScope(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -683,6 +983,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <label className="mb-1 block font-semibold text-slate-600">Mô tả ưu đãi</label>
               <input
                 type="text"
+                disabled={isAddingPromo}
                 value={promoDescInput}
                 onChange={(e) => setPromoDescInput(e.target.value)}
                 placeholder="VD: Giảm 15% khung giờ thấp điểm buổi trưa"
@@ -694,6 +995,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Loại giảm</label>
                 <select
+                  disabled={isAddingPromo}
                   value={promoType}
                   onChange={(e) => setPromoType(e.target.value as 'PERCENT' | 'FIXED')}
                   className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -711,6 +1013,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                   min={1}
                   max={promoType === 'PERCENT' ? 100 : undefined}
                   step={promoType === 'PERCENT' ? 5 : 10000}
+                  disabled={isAddingPromo}
                   value={promoValue}
                   onChange={(e) => setPromoValue(Number(e.target.value))}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -722,6 +1025,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                   type="number"
                   min={0}
                   step={50000}
+                  disabled={isAddingPromo}
                   value={promoMinAmount}
                   onChange={(e) => setPromoMinAmount(Number(e.target.value))}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -731,10 +1035,20 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
 
             <button
               type="submit"
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-blue-700"
+              disabled={isAddingPromo}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              <Plus className="h-4 w-4" />
-              Phát hành mã khuyến mãi
+              {isAddingPromo ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Đang phát hành...
+                </>
+              ) : (
+                <>
+                  <Plus className="h-4 w-4" />
+                  Phát hành mã khuyến mãi
+                </>
+              )}
             </button>
           </form>
 
@@ -750,10 +1064,11 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                   ? facilities.find((f) => f.id === p.facilityId)
                   : undefined;
                 const canDelete = isSuperAdmin || (!isGlobal && p.facilityId === assignedFacilityId);
+                const isDeletingThis = deletingPromoCode === p.code;
 
                 return (
                   <div
-                    key={p.code}
+                    key={p.voucherId ?? p.code}
                     className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs"
                   >
                     <div>
@@ -786,10 +1101,15 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                     {canDelete ? (
                       <button
                         type="button"
-                        onClick={() => removePromoCode(p.code)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-700 transition hover:bg-rose-50"
+                        disabled={deletingPromoCode !== null}
+                        onClick={() => void handleRemovePromo(p.code)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {isDeletingThis ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                         Xóa mã
                       </button>
                     ) : (
@@ -814,17 +1134,35 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
         <div className="grid grid-cols-1 gap-5 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs lg:grid-cols-12">
           {/* Add lock form */}
           <form
-            onSubmit={handleCreateLock}
+            onSubmit={(e) => void handleCreateLock(e)}
             className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs lg:col-span-5"
           >
             <p className="text-sm font-extrabold text-slate-900">Tạo lịch khóa sân mới</p>
+
+            {blockError && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 font-semibold text-rose-700">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span className="flex-1">{blockError}</span>
+                <button
+                  type="button"
+                  onClick={() => setBlockError(null)}
+                  className="text-rose-500 hover:text-rose-700"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Chọn sân</label>
                 <select
+                  disabled={isCreatingBlock}
                   value={activeLockCourtId}
-                  onChange={(e) => setLockCourtId(e.target.value)}
+                  onChange={(e) => {
+                    setLockCourtId(e.target.value);
+                    setBlockError(null);
+                  }}
                   className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
                 >
                   {scopedCourts.map((c) => (
@@ -838,8 +1176,12 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Ngày khóa</label>
                 <select
+                  disabled={isCreatingBlock}
                   value={lockDate}
-                  onChange={(e) => setLockDate(e.target.value)}
+                  onChange={(e) => {
+                    setLockDate(e.target.value);
+                    setBlockError(null);
+                  }}
                   className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
                 >
                   {next7Days.map((d) => (
@@ -855,8 +1197,12 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Bắt đầu</label>
                 <select
+                  disabled={isCreatingBlock}
                   value={lockStartSlot}
-                  onChange={(e) => setLockStartSlot(Number(e.target.value))}
+                  onChange={(e) => {
+                    setLockStartSlot(Number(e.target.value));
+                    setBlockError(null);
+                  }}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
                 >
                   {Array.from({ length: TOTAL_SLOTS - 1 }, (_, i) => i).map((s) => (
@@ -870,8 +1216,12 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Thời lượng</label>
                 <select
+                  disabled={isCreatingBlock}
                   value={lockSlotCount}
-                  onChange={(e) => setLockSlotCount(Number(e.target.value))}
+                  onChange={(e) => {
+                    setLockSlotCount(Number(e.target.value));
+                    setBlockError(null);
+                  }}
                   className="tabular-nums w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
                 >
                   {[2, 3, 4, 6].map((cnt) => (
@@ -885,6 +1235,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <div>
                 <label className="mb-1 block font-semibold text-slate-600">Loại khóa</label>
                 <select
+                  disabled={isCreatingBlock}
                   value={lockType}
                   onChange={(e) => setLockType(e.target.value as 'MAINTENANCE' | 'EVENT')}
                   className="w-full rounded-xl border border-slate-200 bg-white px-2.5 py-2 font-semibold text-slate-900"
@@ -899,6 +1250,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
               <label className="mb-1 block font-semibold text-slate-600">Lý do</label>
               <input
                 type="text"
+                disabled={isCreatingBlock}
                 value={lockReason}
                 onChange={(e) => setLockReason(e.target.value)}
                 placeholder="VD: Thay lưới cầu môn, Giải đấu nội bộ..."
@@ -908,11 +1260,20 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
 
             <button
               type="submit"
-              disabled={!activeLockCourtId}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-rose-700 disabled:bg-slate-300"
+              disabled={!activeLockCourtId || isCreatingBlock}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:bg-slate-300"
             >
-              <Plus className="h-4 w-4" />
-              Thêm lịch khóa sân
+              {isCreatingBlock ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Đang tạo lịch khóa...
+                </>
+              ) : (
+                <>
+                  <Plus className="h-4 w-4" />
+                  Thêm lịch khóa sân
+                </>
+              )}
             </button>
           </form>
 
@@ -930,6 +1291,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                 {scopedBlocks.map((mb) => {
                   const court = courts.find((c) => c.id === mb.courtId);
                   const fac = facilities.find((f) => f.id === mb.facilityId);
+                  const isDeletingThis = deletingBlockId === mb.id;
                   return (
                     <div
                       key={mb.id}
@@ -940,7 +1302,9 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                           <span className="rounded-md bg-rose-600 px-2 py-0.5 text-[10px] font-bold text-white">
                             {mb.type === 'EVENT' ? 'SỰ KIỆN' : 'BẢO TRÌ'}
                           </span>
-                          <span className="font-extrabold text-slate-900">{court?.name}</span>
+                          <span className="font-extrabold text-slate-900">
+                            {court?.name ?? mb.courtName ?? `Sân #${mb.courtId}`}
+                          </span>
                           {effectiveFacilityId === 'ALL' && fac && (
                             <span className="rounded-md bg-white px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
                               {fac.shortName}
@@ -956,10 +1320,15 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() => removeMaintenanceBlock(mb.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-700 transition hover:bg-rose-50"
+                        disabled={deletingBlockId !== null}
+                        onClick={() => void handleRemoveBlock(mb.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1.5 text-xs font-bold text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {isDeletingThis ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                         Mở khóa
                       </button>
                     </div>

@@ -9,15 +9,22 @@ import {
   Flame,
   Lightbulb,
   Link2,
+  Loader2,
   Lock,
   LogIn,
   MapPin,
   Repeat,
+  Sparkles,
   Tag,
   Ticket,
   Trash2,
 } from 'lucide-react';
 import { useSportHub } from '../../context/SportHubContext';
+import type {
+  ApiPricePreview,
+  ApiVoucherValidation,
+  BookingItemInput,
+} from '../../services/sportHubApi';
 import type { Booking, ConflictMode, Court, PromoCode, SportType } from '../../types';
 import {
   calculatePriceBreakdown,
@@ -26,8 +33,10 @@ import {
   formatSlotRange,
   formatVND,
   generateRecurringDates,
+  getAvailabilityKey,
   getNext7Days,
   isRangeAvailable,
+  slotToTime,
   SPORT_META,
 } from '../../utils/timeAndPrice';
 import { StatusLegend } from '../shared/StatusLegend';
@@ -63,6 +72,10 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     bookings,
     maintenanceBlocks,
     promoCodes,
+    availabilityMap,
+    fetchAvailabilityForDate,
+    previewBookingPrice,
+    validateVoucherCode,
     createHoldBookings,
     confirmHoldBookings,
     releaseHoldBookings,
@@ -71,7 +84,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
 
   const isGuest = role === 'GUEST';
   const next7Days = useMemo(() => getNext7Days(), []);
-  const [facilityId, setFacilityId] = useState(facilities[0]?.id ?? 'fac-1');
+  const [facilityId, setFacilityId] = useState(facilities[0]?.id ?? '');
   const [sport, setSport] = useState<SportType>('FOOTBALL');
   const [selectedDate, setSelectedDate] = useState(next7Days[0].iso);
   const [selection, setSelection] = useState<CustomerSelection | null>(null);
@@ -87,15 +100,56 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
   // Pricing & checkout state
   const [promoInput, setPromoInput] = useState('');
   const [appliedPromo, setAppliedPromo] = useState<PromoCode | null>(null);
+  const [validatedVoucher, setValidatedVoucher] = useState<ApiVoucherValidation | null>(null);
+  const [isValidatingPromo, setIsValidatingPromo] = useState(false);
   const [promoError, setPromoError] = useState<string | null>(null);
+
+  // Live server price preview & availability loading state
+  const [isLoadingAvailability, setIsLoadingAvailability] = useState(false);
+  const [serverPricePreview, setServerPricePreview] = useState<ApiPricePreview | null>(null);
+  const [isPreviewingPrice, setIsPreviewingPrice] = useState(false);
+
   const depositOptions =
     systemPolicy.depositOptions.length > 0 ? systemPolicy.depositOptions : [30, 50];
   const [depositPercent, setDepositPercent] = useState<number>(depositOptions[0] ?? 30);
   const [customerName, setCustomerName] = useState(customerProfile.name);
   const [customerPhone, setCustomerPhone] = useState(customerProfile.phone);
 
-  // Active Hold modal
+  // Active Hold modal & hold creation loading state
+  const [isCreatingHold, setIsCreatingHold] = useState(false);
   const [activeHoldBookings, setActiveHoldBookings] = useState<Booking[] | null>(null);
+  const [activeHoldCourt, setActiveHoldCourt] = useState<Court | null>(null);
+
+  // Ensure facilityId stays synced once facilities hydrate from TiDB
+  useEffect(() => {
+    if (facilities.length === 0) return;
+    if (!facilityId || !facilities.some((f) => f.id === facilityId)) {
+      setFacilityId(facilities[0].id);
+    }
+  }, [facilities, facilityId]);
+
+  // Fetch live availability from FastAPI/TiDB whenever facilityId or selectedDate changes
+  useEffect(() => {
+    if (!facilityId || !selectedDate) return;
+    let active = true;
+    setIsLoadingAvailability(true);
+    void fetchAvailabilityForDate(facilityId, selectedDate).finally(() => {
+      if (active) setIsLoadingAvailability(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [facilityId, selectedDate, fetchAvailabilityForDate]);
+
+  const currentAvailability = useMemo(
+    () => (facilityId ? availabilityMap[getAvailabilityKey(facilityId, selectedDate)] ?? null : null),
+    [availabilityMap, facilityId, selectedDate]
+  );
+
+  const selectedFacility = useMemo(
+    () => facilities.find((f) => f.id === facilityId) ?? null,
+    [facilities, facilityId]
+  );
 
   // Keep contact inputs synced with authenticated customer profile
   useEffect(() => {
@@ -140,6 +194,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
   useEffect(() => {
     if (appliedPromo?.facilityId && appliedPromo.facilityId !== facilityId) {
       setAppliedPromo(null);
+      setValidatedVoucher(null);
       setPromoInput('');
       setPromoError(null);
     }
@@ -154,6 +209,55 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     () => (selection ? courts.find((c) => c.id === selection.courtId) ?? null : null),
     [selection, courts]
   );
+
+  // Build backend BookingItemInput for current selection
+  const currentBookingItems = useMemo<BookingItemInput[]>(() => {
+    if (!selection || !selectedCourt) return [];
+    const courtNumId = Number(selectedCourt.id);
+    if (!Number.isFinite(courtNumId) || courtNumId <= 0) return [];
+    const openHour = selectedFacility?.openHour;
+    return [
+      {
+        court_id: courtNumId,
+        date: selectedDate,
+        start_time: slotToTime(selection.startSlot, openHour),
+        end_time: slotToTime(selection.startSlot + selection.slotCount, openHour),
+      },
+    ];
+  }, [selection, selectedCourt, selectedFacility?.openHour, selectedDate]);
+
+  // Clear cached voucher validation when slot selection changes so preview recalculates cleanly
+  useEffect(() => {
+    setValidatedVoucher(null);
+  }, [selection?.courtId, selection?.startSlot, selection?.slotCount, selectedDate, facilityId]);
+
+  // Fetch server-calculated dynamic price breakdown whenever a slot range is selected
+  useEffect(() => {
+    if (!facilityId || currentBookingItems.length === 0) {
+      setServerPricePreview(null);
+      setIsPreviewingPrice(false);
+      return;
+    }
+
+    let active = true;
+    setIsPreviewingPrice(true);
+    void previewBookingPrice({
+      facilityId,
+      items: currentBookingItems,
+      voucherCode: appliedPromo?.code ?? null,
+      source: 'ONLINE',
+    })
+      .then((preview) => {
+        if (active) setServerPricePreview(preview);
+      })
+      .finally(() => {
+        if (active) setIsPreviewingPrice(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [facilityId, currentBookingItems, appliedPromo?.code, previewBookingPrice]);
 
   const myBookingsCount = useMemo(
     () =>
@@ -215,7 +319,9 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       newCount,
       courts,
       bookings,
-      maintenanceBlocks
+      maintenanceBlocks,
+      undefined,
+      currentAvailability
     );
 
     if (allFree) {
@@ -250,6 +356,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     const conflictDates: string[] = [];
 
     for (const d of allDates) {
+      const dayAvailability = availabilityMap[getAvailabilityKey(facilityId, d)] ?? null;
       const ok = isRangeAvailable(
         selectedCourt,
         d,
@@ -257,7 +364,9 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
         selection.slotCount,
         courts,
         bookings,
-        maintenanceBlocks
+        maintenanceBlocks,
+        undefined,
+        dayAvailability
       );
       if (ok) availableDates.push(d);
       else conflictDates.push(d);
@@ -274,6 +383,8 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     courts,
     bookings,
     maintenanceBlocks,
+    availabilityMap,
+    facilityId,
   ]);
 
   const singleBreakdown = useMemo(() => {
@@ -286,6 +397,22 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     );
   }, [selection, selectedCourt, appliedPromo]);
 
+  const effectiveSingleSubtotal = serverPricePreview
+    ? serverPricePreview.court_subtotal
+    : (singleBreakdown?.subtotal ?? 0);
+
+  const effectiveDiscountAmount = serverPricePreview
+    ? serverPricePreview.discount_amount
+    : validatedVoucher && appliedPromo?.code === validatedVoucher.code
+      ? validatedVoucher.discount_amount
+      : (singleBreakdown?.discountAmount ?? 0);
+
+  const effectiveSingleFinal = serverPricePreview
+    ? serverPricePreview.grand_total
+    : validatedVoucher && appliedPromo?.code === validatedVoucher.code
+      ? validatedVoucher.final_amount
+      : (singleBreakdown?.finalAmount ?? 0);
+
   const bookableDatesCount = isRecurring
     ? conflictMode === 'ALL_OR_NOTHING' && recurringAnalysis.conflictDates.length > 0
       ? 0
@@ -294,19 +421,63 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       ? 1
       : 0;
 
-  const totalOrderAmount = singleBreakdown ? singleBreakdown.finalAmount * bookableDatesCount : 0;
+  const totalOrderAmount = singleBreakdown ? effectiveSingleFinal * bookableDatesCount : 0;
   const depositAmount = Math.round((totalOrderAmount * depositPercent) / 100);
 
-  const handleApplyPromo = (codeStr?: string) => {
+  const handleApplyPromo = async (codeStr?: string) => {
     const code = (codeStr ?? promoInput).trim().toUpperCase();
     if (!code) {
       setAppliedPromo(null);
+      setValidatedVoucher(null);
       setPromoError(null);
       return;
     }
+
+    // When authenticated (CUSTOMER / logged-in), validate directly with FastAPI/TiDB
+    if (role === 'CUSTOMER') {
+      setIsValidatingPromo(true);
+      setPromoError(null);
+      try {
+        const res = await validateVoucherCode({
+          code,
+          facilityId,
+          subtotal: effectiveSingleSubtotal > 0 ? effectiveSingleSubtotal : undefined,
+          items: currentBookingItems.length > 0 ? currentBookingItems : undefined,
+        });
+        if (!res.ok || !res.data) {
+          setAppliedPromo(null);
+          setValidatedVoucher(null);
+          setPromoError(res.error ?? 'Mã giảm giá không hợp lệ hoặc không áp dụng cho đơn này.');
+          return;
+        }
+        const matched = availablePromoCodes.find((p) => p.code === res.data!.code);
+        const nextPromo: PromoCode = matched ?? {
+          voucherId: res.data.voucher_id,
+          code: res.data.code,
+          description: res.data.name,
+          type: res.data.discount_type,
+          value: res.data.discount_value,
+        };
+        setPromoInput(res.data.code);
+        setAppliedPromo(nextPromo);
+        setValidatedVoucher(res.data);
+        setPromoError(null);
+        pushToast({
+          type: 'success',
+          title: `Đã áp dụng mã ${res.data.code}`,
+          description: `Giảm ${formatVND(res.data.discount_amount)} • ${res.data.name}`,
+        });
+      } finally {
+        setIsValidatingPromo(false);
+      }
+      return;
+    }
+
+    // Guest preview fallback using loaded catalog vouchers
     const found = availablePromoCodes.find((p) => p.code === code);
     if (!found) {
       setAppliedPromo(null);
+      setValidatedVoucher(null);
       const sampleCodes = availablePromoCodes.slice(0, 2).map((p) => p.code).join(' hoặc ');
       setPromoError(
         sampleCodes
@@ -315,17 +486,15 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       );
       return;
     }
-    if (
-      found.minAmount &&
-      singleBreakdown &&
-      singleBreakdown.subtotal < found.minAmount
-    ) {
+    if (found.minAmount && effectiveSingleSubtotal < found.minAmount) {
       setAppliedPromo(null);
+      setValidatedVoucher(null);
       setPromoError(`Mã ${found.code} áp dụng cho đơn từ ${formatVND(found.minAmount)} trở lên.`);
       return;
     }
     setPromoInput(found.code);
     setAppliedPromo(found);
+    setValidatedVoucher(null);
     setPromoError(null);
     pushToast({
       type: 'success',
@@ -353,8 +522,8 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     setIsRecurring(checked);
   };
 
-  const handleStartHold = () => {
-    if (!selection || !selectedCourt) return;
+  const handleStartHold = async () => {
+    if (!selection || !selectedCourt || isCreatingHold) return;
 
     if (isGuest) {
       setPendingGuestSelection({
@@ -371,14 +540,21 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     }
 
     const datesToBook = isRecurring
-      ? recurringAnalysis.availableDates
+      ? recurringAnalysis.allDates.length > 0
+        ? recurringAnalysis.allDates
+        : recurringAnalysis.availableDates
       : [selectedDate];
 
-    if (isRecurring && conflictMode === 'ALL_OR_NOTHING' && recurringAnalysis.conflictDates.length > 0) {
+    if (
+      isRecurring &&
+      conflictMode === 'ALL_OR_NOTHING' &&
+      recurringAnalysis.conflictDates.length > 0
+    ) {
       pushToast({
         type: 'error',
         title: 'Có ngày trùng lịch',
-        description: 'Chế độ Tất cả hoặc Không (ALL_OR_NOTHING) đang chặn đặt lịch khi có ngày trùng.',
+        description:
+          'Chế độ Tất cả hoặc Không (ALL_OR_NOTHING) đang chặn đặt lịch khi có ngày trùng.',
       });
       return;
     }
@@ -392,20 +568,27 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       return;
     }
 
-    const created = createHoldBookings({
-      courtId: selectedCourt.id,
-      dates: datesToBook,
-      startSlot: selection.startSlot,
-      slotCount: selection.slotCount,
-      customerName,
-      customerPhone,
-      promo: appliedPromo,
-      depositPercent,
-      isRecurring,
-    });
+    setIsCreatingHold(true);
+    try {
+      const created = await createHoldBookings({
+        courtId: selectedCourt.id,
+        dates: datesToBook,
+        startSlot: selection.startSlot,
+        slotCount: selection.slotCount,
+        customerName,
+        customerPhone,
+        promo: appliedPromo,
+        depositPercent,
+        isRecurring,
+        conflictStrategy: isRecurring ? conflictMode : undefined,
+      });
 
-    if (created.length > 0) {
-      setActiveHoldBookings(created);
+      if (created.length > 0) {
+        setActiveHoldCourt(selectedCourt);
+        setActiveHoldBookings(created);
+      }
+    } finally {
+      setIsCreatingHold(false);
     }
   };
 
@@ -636,7 +819,17 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
           <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
             {/* Matrix Area */}
             <div className="space-y-3 xl:col-span-8">
-              <StatusLegend />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex-1">
+                  <StatusLegend />
+                </div>
+                {isLoadingAvailability && (
+                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-bold text-blue-700">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Đang tải lịch thực...
+                  </span>
+                )}
+              </div>
 
               <TimeSlotMatrix
                 mode="CUSTOMER"
@@ -645,6 +838,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                 allCourts={courts}
                 bookings={bookings}
                 maintenanceBlocks={maintenanceBlocks}
+                availability={currentAvailability}
                 selection={selection}
                 onSelectSlot={handleSelectSlot}
               />
@@ -866,38 +1060,88 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
 
                     {/* Dynamic Price Breakdown */}
                     <div className="space-y-2 text-xs">
-                      <p className="font-bold text-slate-800">Bóc tách giá động (1 buổi)</p>
-                      {singleBreakdown.normalSlots > 0 && (
-                        <div className="flex justify-between text-slate-600">
-                          <span>
-                            Giờ thường ({formatDuration(singleBreakdown.normalSlots)})
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-bold text-slate-800">Bóc tách giá động (1 buổi)</p>
+                        {isPreviewingPrice ? (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-blue-600">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Đang tính giá...
                           </span>
-                          <span className="tabular-nums font-semibold text-slate-800">
-                            {formatVND(singleBreakdown.normalAmount)}
+                        ) : serverPricePreview ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                            <Sparkles className="h-2.5 w-2.5" />
+                            Giá máy chủ
                           </span>
+                        ) : null}
+                      </div>
+
+                      {serverPricePreview && serverPricePreview.breakdown.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {serverPricePreview.breakdown.map((seg, idx) => (
+                            <div
+                              key={`${seg.court_id}-${seg.start_time}-${seg.end_time}-${idx}`}
+                              className="space-y-0.5"
+                            >
+                              <div className="flex justify-between text-slate-600">
+                                <span className="truncate pr-2">
+                                  {seg.rule_name || 'Khung giờ'}{' '}
+                                  <span className="tabular-nums text-slate-400">
+                                    ({seg.start_time}–{seg.end_time})
+                                  </span>
+                                </span>
+                                <span className="tabular-nums shrink-0 font-semibold text-slate-800">
+                                  {formatVND(seg.subtotal - (seg.lighting_fee || 0))}
+                                </span>
+                              </div>
+                              {seg.lighting_fee > 0 && (
+                                <div className="flex justify-between text-blue-700">
+                                  <span className="inline-flex items-center gap-1">
+                                    <Lightbulb className="h-3 w-3" />
+                                    Phụ phí đèn ({seg.start_time}–{seg.end_time})
+                                  </span>
+                                  <span className="tabular-nums font-semibold">
+                                    {formatVND(seg.lighting_fee)}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                      )}
-                      {singleBreakdown.peakSlots > 0 && (
-                        <div className="flex justify-between text-amber-700">
-                          <span className="inline-flex items-center gap-1">
-                            <Flame className="h-3.5 w-3.5" />
-                            Giờ vàng 17–21h ({formatDuration(singleBreakdown.peakSlots)})
-                          </span>
-                          <span className="tabular-nums font-semibold">
-                            {formatVND(singleBreakdown.peakAmount)}
-                          </span>
-                        </div>
-                      )}
-                      {singleBreakdown.lightingSlots > 0 && (
-                        <div className="flex justify-between text-blue-700">
-                          <span className="inline-flex items-center gap-1">
-                            <Lightbulb className="h-3.5 w-3.5" />
-                            Phụ phí bật đèn ({formatDuration(singleBreakdown.lightingSlots)})
-                          </span>
-                          <span className="tabular-nums font-semibold">
-                            {formatVND(singleBreakdown.lightingAmount)}
-                          </span>
-                        </div>
+                      ) : (
+                        <>
+                          {singleBreakdown.normalSlots > 0 && (
+                            <div className="flex justify-between text-slate-600">
+                              <span>
+                                Giờ thường ({formatDuration(singleBreakdown.normalSlots)})
+                              </span>
+                              <span className="tabular-nums font-semibold text-slate-800">
+                                {formatVND(singleBreakdown.normalAmount)}
+                              </span>
+                            </div>
+                          )}
+                          {singleBreakdown.peakSlots > 0 && (
+                            <div className="flex justify-between text-amber-700">
+                              <span className="inline-flex items-center gap-1">
+                                <Flame className="h-3.5 w-3.5" />
+                                Giờ vàng 17–21h ({formatDuration(singleBreakdown.peakSlots)})
+                              </span>
+                              <span className="tabular-nums font-semibold">
+                                {formatVND(singleBreakdown.peakAmount)}
+                              </span>
+                            </div>
+                          )}
+                          {singleBreakdown.lightingSlots > 0 && (
+                            <div className="flex justify-between text-blue-700">
+                              <span className="inline-flex items-center gap-1">
+                                <Lightbulb className="h-3.5 w-3.5" />
+                                Phụ phí bật đèn ({formatDuration(singleBreakdown.lightingSlots)})
+                              </span>
+                              <span className="tabular-nums font-semibold">
+                                {formatVND(singleBreakdown.lightingAmount)}
+                              </span>
+                            </div>
+                          )}
+                        </>
                       )}
 
                       {/* Promo Code */}
@@ -907,17 +1151,23 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                             <Tag className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-slate-400" />
                             <input
                               type="text"
+                              disabled={isValidatingPromo}
                               value={promoInput}
-                              onChange={(e) => setPromoInput(e.target.value.toUpperCase())}
+                              onChange={(e) => {
+                                setPromoInput(e.target.value.toUpperCase());
+                                setPromoError(null);
+                              }}
                               placeholder="Mã giảm giá (vd: CHAOBANMOI)"
-                              className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pr-2.5 pl-8 text-xs font-semibold uppercase text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                              className="w-full rounded-xl border border-slate-200 bg-slate-50 py-2 pr-2.5 pl-8 text-xs font-semibold uppercase text-slate-900 outline-none focus:border-emerald-500 focus:bg-white disabled:opacity-60"
                             />
                           </div>
                           <button
                             type="button"
-                            onClick={() => handleApplyPromo()}
-                            className="rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white hover:bg-slate-800"
+                            disabled={isValidatingPromo}
+                            onClick={() => void handleApplyPromo()}
+                            className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:cursor-wait disabled:opacity-60"
                           >
+                            {isValidatingPromo && <Loader2 className="h-3 w-3 animate-spin" />}
                             Áp dụng
                           </button>
                         </div>
@@ -926,9 +1176,10 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                             <button
                               key={p.code}
                               type="button"
-                              onClick={() => handleApplyPromo(p.code)}
+                              disabled={isValidatingPromo}
+                              onClick={() => void handleApplyPromo(p.code)}
                               title={p.description}
-                              className={`rounded-md border px-2 py-0.5 text-[10px] font-bold transition ${
+                              className={`rounded-md border px-2 py-0.5 text-[10px] font-bold transition disabled:opacity-60 ${
                                 appliedPromo?.code === p.code
                                   ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
                                   : 'border-slate-200 bg-white text-slate-600 hover:border-emerald-300'
@@ -950,11 +1201,11 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                         )}
                       </div>
 
-                      {singleBreakdown.discountAmount > 0 && (
+                      {effectiveDiscountAmount > 0 && (
                         <div className="flex justify-between font-semibold text-emerald-700">
                           <span>Giảm giá ({appliedPromo?.code})</span>
                           <span className="tabular-nums">
-                            -{formatVND(singleBreakdown.discountAmount)}
+                            -{formatVND(effectiveDiscountAmount)}
                           </span>
                         </div>
                       )}
@@ -1021,11 +1272,16 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                     {/* Submit CTA */}
                     <button
                       type="button"
-                      disabled={bookableDatesCount === 0}
-                      onClick={handleStartHold}
+                      disabled={bookableDatesCount === 0 || isCreatingHold}
+                      onClick={() => void handleStartHold()}
                       className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-extrabold text-white shadow-md shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
                     >
-                      {isGuest ? (
+                      {isCreatingHold ? (
+                        <>
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          Đang giữ chỗ trên hệ thống...
+                        </>
+                      ) : isGuest ? (
                         <>
                           <Lock className="h-4 w-4" />
                           Giữ chỗ & Thanh toán • Cọc {formatVND(depositAmount)}
@@ -1046,18 +1302,27 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       )}
 
       {/* 10-min Hold & Payment Modal */}
-      {activeHoldBookings && selectedCourt && (
+      {activeHoldBookings && (activeHoldCourt || selectedCourt) && (
         <HoldPaymentModal
           bookings={activeHoldBookings}
-          court={selectedCourt}
-          onConfirmPayment={() => {
-            confirmHoldBookings(activeHoldBookings.map((b) => b.id));
-            setActiveHoldBookings(null);
-            setSelection(null);
+          court={(activeHoldCourt || selectedCourt)!}
+          onConfirmPayment={async () => {
+            const res = await confirmHoldBookings(activeHoldBookings.map((b) => b.id));
+            if (res.ok) {
+              setActiveHoldBookings(null);
+              setActiveHoldCourt(null);
+              setSelection(null);
+            }
           }}
-          onCancelHold={() => {
-            releaseHoldBookings(activeHoldBookings.map((b) => b.id));
+          onCancelHold={async () => {
+            await releaseHoldBookings(activeHoldBookings.map((b) => b.id));
             setActiveHoldBookings(null);
+            setActiveHoldCourt(null);
+          }}
+          onAutoCompleted={() => {
+            setActiveHoldBookings(null);
+            setActiveHoldCourt(null);
+            setSelection(null);
           }}
         />
       )}

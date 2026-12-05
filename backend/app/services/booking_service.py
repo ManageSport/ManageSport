@@ -406,38 +406,44 @@ def reschedule(
 ) -> Booking:
     from ..models import Facility
 
-    if booking.booking_status != "CONFIRMED":
+    allowed_statuses = ("CONFIRMED", "CHECKED_IN") if actor.is_staff else ("CONFIRMED",)
+    if booking.booking_status not in allowed_statuses:
         raise ApiError(
             409,
             "INVALID_BOOKING_STATUS",
-            "Chỉ đổi lịch được cho đơn đang CONFIRMED.",
+            (
+                "Chỉ đổi lịch/đổi sân được cho đơn đang CONFIRMED hoặc CHECKED_IN."
+                if actor.is_staff
+                else "Chỉ đổi lịch được cho đơn đang CONFIRMED."
+            ),
             [{"booking_status": booking.booking_status}],
         )
     now = now_naive()
-    hours = _hours_until_start(booking, now)
-    if hours < CANCEL_RESCHEDULE_WINDOW_HOURS:
-        raise ApiError(
-            422,
-            "CANCELLATION_WINDOW_EXPIRED",
-            "Đã quá mốc 6 giờ trước giờ chơi, không thể tự đổi lịch. Vui lòng liên hệ cơ sở.",
-            [{"hours_until_start": round(hours, 2)}],
-        )
-    if hours < CANCEL_FULL_REFUND_HOURS:
-        if booking.reschedule_count >= RESCHEDULE_LIMIT_IN_WINDOW:
+    if actor.is_customer:
+        hours = _hours_until_start(booking, now)
+        if hours < CANCEL_RESCHEDULE_WINDOW_HOURS:
             raise ApiError(
                 422,
-                "RESCHEDULE_LIMIT_REACHED",
-                "Trong khung 6-24 giờ chỉ được đổi lịch 1 lần.",
-                [{"reschedule_count": booking.reschedule_count}],
+                "CANCELLATION_WINDOW_EXPIRED",
+                "Đã quá mốc 6 giờ trước giờ chơi, không thể tự đổi lịch. Vui lòng liên hệ cơ sở.",
+                [{"hours_until_start": round(hours, 2)}],
             )
-        for item in payload.items:
-            if item.date > now.date() + timedelta(days=RESCHEDULE_MAX_DAYS_AHEAD):
+        if hours < CANCEL_FULL_REFUND_HOURS:
+            if booking.reschedule_count >= RESCHEDULE_LIMIT_IN_WINDOW:
                 raise ApiError(
                     422,
-                    "RESCHEDULE_WINDOW_INVALID",
-                    f"Chỉ được đổi sang ngày trong vòng {RESCHEDULE_MAX_DAYS_AHEAD} ngày.",
-                    [item.model_dump()],
+                    "RESCHEDULE_LIMIT_REACHED",
+                    "Trong khung 6-24 giờ chỉ được đổi lịch 1 lần.",
+                    [{"reschedule_count": booking.reschedule_count}],
                 )
+            for item in payload.items:
+                if item.date > now.date() + timedelta(days=RESCHEDULE_MAX_DAYS_AHEAD):
+                    raise ApiError(
+                        422,
+                        "RESCHEDULE_WINDOW_INVALID",
+                        f"Chỉ được đổi sang ngày trong vòng {RESCHEDULE_MAX_DAYS_AHEAD} ngày.",
+                        [item.model_dump()],
+                    )
 
     facility = db.get(Facility, booking.facility_id)
     price = compute_price(db, facility, payload.items, voucher_code=booking.voucher_code)
@@ -647,6 +653,50 @@ def check_out(
             "paid_amount": booking.paid_amount,
             "grand_total": booking.grand_total,
             "settled_payment_id": settled_payment.id if settled_payment else None,
+        },
+        request=request,
+    )
+    return booking
+
+
+def mark_no_show(
+    db: Session,
+    actor: CurrentUser,
+    booking: Booking,
+    reason: str | None = None,
+    request: Request | None = None,
+) -> Booking:
+    if booking.booking_status != "CONFIRMED":
+        raise ApiError(
+            409,
+            "INVALID_BOOKING_STATUS",
+            "Chỉ đánh dấu No-show cho đơn đang CONFIRMED.",
+            [{"booking_status": booking.booking_status}],
+        )
+    before = {
+        "booking_status": booking.booking_status,
+        "payment_status": booking.payment_status,
+        "paid_amount": booking.paid_amount,
+    }
+    booking.booking_status = "NO_SHOW"
+    booking.payment_status = "PAID" if booking.paid_amount > 0 else "UNPAID"
+    if reason:
+        booking.note = (booking.note + " | " if booking.note else "") + f"No-show: {reason}"
+    db.flush()
+    write_audit(
+        db,
+        actor_id=actor.id,
+        actor_role=actor.role,
+        action="BOOKING_NO_SHOW",
+        entity_type="BOOKING",
+        entity_id=booking.id,
+        facility_id=booking.facility_id,
+        before=before,
+        after={
+            "booking_status": booking.booking_status,
+            "payment_status": booking.payment_status,
+            "forfeited_deposit": booking.paid_amount,
+            "reason": reason,
         },
         request=request,
     )

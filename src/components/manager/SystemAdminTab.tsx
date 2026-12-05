@@ -1,8 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Building2,
+  CheckCircle2,
   Clock,
+  Loader2,
   MapPin,
   Plus,
   Save,
@@ -37,6 +40,9 @@ export const SystemAdminTab: React.FC = () => {
   const [facOpenHour, setFacOpenHour] = useState(6);
   const [facCloseHour, setFacCloseHour] = useState(23);
   const [facRating, setFacRating] = useState(4.8);
+  const [isCreatingFacility, setIsCreatingFacility] = useState(false);
+  const [facilityError, setFacilityError] = useState<string | null>(null);
+  const [facilitySuccess, setFacilitySuccess] = useState<string | null>(null);
 
   // Policy draft state
   const [freeRefundHours, setFreeRefundHours] = useState(systemPolicy.freeRefundHours);
@@ -53,7 +59,7 @@ export const SystemAdminTab: React.FC = () => {
           (b) => b.status !== 'CANCELLED' && b.status !== 'NO_SHOW'
         );
         const revenue = validBookings.reduce(
-          (sum, b) => sum + b.totalCourtAmount + getBookingPosTotal(b),
+          (sum, b) => sum + b.totalCourtAmount + (b.serviceSubtotal ?? getBookingPosTotal(b)),
           0
         );
         const activeStaff = staffMembers.filter(
@@ -91,22 +97,36 @@ export const SystemAdminTab: React.FC = () => {
     );
   }
 
-  const handleCreateFacility = (e: React.FormEvent) => {
+  const handleCreateFacility = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!facName.trim() || !facAddress.trim()) return;
-    addFacility({
-      name: facName.trim(),
-      shortName: facShortName.trim() || facName.trim(),
-      district: facDistrict.trim() || 'TP. Hồ Chí Minh',
-      address: facAddress.trim(),
-      openHour: Math.max(0, Math.min(23, facOpenHour)),
-      closeHour: Math.max(1, Math.min(24, facCloseHour)),
-      rating: Math.max(1, Math.min(5, facRating)),
-    });
-    setFacName('');
-    setFacShortName('');
-    setFacDistrict('');
-    setFacAddress('');
+    if (!facName.trim() || !facAddress.trim() || isCreatingFacility) return;
+    setFacilityError(null);
+    setFacilitySuccess(null);
+    setIsCreatingFacility(true);
+    try {
+      const created = await addFacility({
+        name: facName.trim(),
+        shortName: facShortName.trim() || facName.trim(),
+        district: facDistrict.trim() || 'TP. Hồ Chí Minh',
+        address: facAddress.trim(),
+        openHour: Math.max(0, Math.min(23, facOpenHour)),
+        closeHour: Math.max(1, Math.min(24, facCloseHour)),
+        rating: Math.max(1, Math.min(5, facRating)),
+      });
+      if (!created) {
+        setFacilityError(
+          'Không thể tạo cơ sở mới trên máy chủ. Kiểm tra lại dữ liệu (giờ mở/đóng cửa) hoặc quyền Super Admin.'
+        );
+        return;
+      }
+      setFacilitySuccess(`Đã khởi tạo cơ sở "${created.name}" thành công và lưu lên TiDB Cloud.`);
+      setFacName('');
+      setFacShortName('');
+      setFacDistrict('');
+      setFacAddress('');
+    } finally {
+      setIsCreatingFacility(false);
+    }
   };
 
   const handleSavePolicy = (e: React.FormEvent) => {
@@ -235,7 +255,7 @@ export const SystemAdminTab: React.FC = () => {
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Create New Facility Form */}
         <form
-          onSubmit={handleCreateFacility}
+          onSubmit={(e) => void handleCreateFacility(e)}
           className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-xs lg:col-span-6"
         >
           <div>
@@ -247,6 +267,20 @@ export const SystemAdminTab: React.FC = () => {
               Chi nhánh mới sẽ lập tức xuất hiện trong bộ lọc toàn hệ thống và danh mục đặt sân
             </p>
           </div>
+
+          {facilityError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 font-semibold text-rose-700">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{facilityError}</span>
+            </div>
+          )}
+
+          {facilitySuccess && (
+            <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 font-semibold text-emerald-700">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{facilitySuccess}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             <div>
@@ -335,10 +369,20 @@ export const SystemAdminTab: React.FC = () => {
 
           <button
             type="submit"
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-700"
+            disabled={isCreatingFacility}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <Plus className="h-4 w-4" />
-            Khởi tạo cơ sở mới
+            {isCreatingFacility ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Đang khởi tạo cơ sở...
+              </>
+            ) : (
+              <>
+                <Plus className="h-4 w-4" />
+                Khởi tạo cơ sở mới
+              </>
+            )}
           </button>
         </form>
 

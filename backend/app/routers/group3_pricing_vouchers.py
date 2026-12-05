@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Request
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..audit import write_audit
@@ -13,6 +13,7 @@ from ..config import VN_TZ
 from ..db import get_db
 from ..deps import (
     get_facility_or_404,
+    get_optional_user,
     get_trace_id,
     require_facility_access,
     require_super_admin,
@@ -26,7 +27,7 @@ from ..schemas import (
     VoucherCreate,
     VoucherValidateRequest,
 )
-from ..security import CurrentUser, get_current_user
+from ..security import CurrentUser, MANAGER_ROLES, SUPER_ADMIN_ROLES, enforce_facility_scope, get_current_user
 from ..serializers import court_name
 from ..timeutil import hhmm_to_minutes, iso, ranges_overlap
 
@@ -338,6 +339,44 @@ def disable_pricing_rule(
     return success(after, get_trace_id(request))
 
 
+# --------------------------------------------------------------------------- 4a. GET /vouchers
+@router.get(
+    "/vouchers",
+    summary="Danh sách mã giảm giá (toàn hệ thống và theo cơ sở)",
+)
+def list_vouchers(
+    request: Request,
+    facility_id: int | None = Query(default=None, description="Lọc theo cơ sở (kèm mã toàn hệ thống)"),
+    include_inactive: bool = Query(default=False, description="Hiển thị cả mã đã vô hiệu hóa (Manager/Admin)"),
+    user: CurrentUser | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    stmt = select(Voucher)
+    can_see_inactive = user is not None and user.role in (SUPER_ADMIN_ROLES | MANAGER_ROLES)
+
+    if user is not None and user.role in SUPER_ADMIN_ROLES:
+        if facility_id is not None:
+            get_facility_or_404(db, facility_id)
+            stmt = stmt.where(or_(Voucher.facility_id == facility_id, Voucher.facility_id.is_(None)))
+    elif user is not None and (user.role in MANAGER_ROLES or user.role == "STAFF"):
+        target_facility = facility_id if facility_id is not None else user.facility_id
+        if target_facility is not None:
+            enforce_facility_scope(user, target_facility)
+            stmt = stmt.where(or_(Voucher.facility_id == target_facility, Voucher.facility_id.is_(None)))
+        else:
+            stmt = stmt.where(Voucher.facility_id.is_(None))
+    else:
+        if facility_id is not None:
+            get_facility_or_404(db, facility_id)
+            stmt = stmt.where(or_(Voucher.facility_id == facility_id, Voucher.facility_id.is_(None)))
+
+    if not (include_inactive and can_see_inactive):
+        stmt = stmt.where(Voucher.is_active.is_(True))
+
+    vouchers = db.scalars(stmt.order_by(Voucher.id.desc())).all()
+    return success([_voucher_payload(v) for v in vouchers], get_trace_id(request))
+
+
 # --------------------------------------------------------------------------- 4. POST /vouchers
 @router.post(
     "/vouchers",
@@ -411,6 +450,46 @@ def create_voucher(
         entity_type="VOUCHER",
         entity_id=voucher.id,
         before=None,
+        after=after,
+        request=request,
+    )
+    db.commit()
+    return success(after, get_trace_id(request))
+
+
+# --------------------------------------------------------------------------- 4b. DELETE /vouchers/{voucher_id}
+@router.delete(
+    "/vouchers/{voucher_id}",
+    summary="Vô hiệu hóa mềm mã giảm giá (is_active=False)",
+)
+def disable_voucher(
+    voucher_id: int,
+    request: Request,
+    user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    voucher = db.get(Voucher, voucher_id)
+    if voucher is None:
+        raise ApiError(404, "RESOURCE_NOT_FOUND", f"Không tìm thấy mã giảm giá id={voucher_id}.")
+    if voucher.facility_id is None:
+        require_super_admin(user)
+    else:
+        require_facility_access(user, voucher.facility_id)
+
+    before = _voucher_payload(voucher)
+    voucher.is_active = False
+    db.flush()
+
+    after = _voucher_payload(voucher)
+    write_audit(
+        db,
+        actor_id=user.id,
+        actor_role=user.role,
+        facility_id=voucher.facility_id,
+        action="DISABLE_VOUCHER",
+        entity_type="VOUCHER",
+        entity_id=voucher.id,
+        before=before,
         after=after,
         request=request,
     )

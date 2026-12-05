@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   BarChart3,
   Building2,
   CalendarCheck2,
@@ -9,11 +10,15 @@ import {
   Crown,
   Eye,
   Globe,
+  Loader2,
   Lock,
   LogIn,
   LogOut,
+  RefreshCw,
   ShieldCheck,
   UserCheck,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { APP_TAB_META, ROLE_CONFIG, ROLE_ORDER } from '../../config/roleConfig';
 import { useSportHub } from '../../context/SportHubContext';
@@ -74,6 +79,8 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
   const {
     role,
     roleConfig,
+    currentUser,
+    demoAccounts,
     setRole,
     activeTab,
     setActiveTab,
@@ -84,8 +91,13 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
     logoutToGuest,
     facilities,
     bookings,
+    isLoading,
+    isSyncing,
+    apiError,
+    refreshAllData,
   } = useSportHub();
 
+  const [switchingRole, setSwitchingRole] = useState<UserRole | null>(null);
   const [clock, setClock] = useState(() =>
     new Date().toLocaleTimeString('vi-VN', {
       hour: '2-digit',
@@ -106,6 +118,21 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
     }, 1000);
     return () => clearInterval(timer);
   }, []);
+
+  const handleRoleSwitch = async (roleId: UserRole) => {
+    if (switchingRole !== null || isSyncing) return;
+    setSwitchingRole(roleId);
+    try {
+      await setRole(roleId);
+    } finally {
+      setSwitchingRole(null);
+    }
+  };
+
+  const handleManualRefresh = () => {
+    if (isSyncing || isLoading) return;
+    void refreshAllData();
+  };
 
   const assignedFacility = facilities.find((f) => f.id === assignedFacilityId) ?? facilities[0];
 
@@ -143,6 +170,8 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
   };
 
   const activeMeta = ROLE_UI_META[role];
+  const displayUserName = currentUser?.fullName || customerProfile.name;
+  const busy = isSyncing || isLoading;
 
   return (
     <header className="sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur-md">
@@ -168,7 +197,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
           </div>
         </div>
 
-        {/* 5-Role Switcher */}
+        {/* 5-Role Demo Quick-Login Switcher */}
         <nav
           aria-label="Chuyển vai trò RBAC"
           className="order-3 flex w-full items-center gap-1 overflow-x-auto rounded-xl border border-slate-200 bg-slate-100/80 p-1 lg:order-2 lg:w-auto"
@@ -178,20 +207,32 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
             const ui = ROLE_UI_META[roleId];
             const active = role === roleId;
             const badge = getRoleBadge(roleId);
+            const isSwitchingThis = switchingRole === roleId;
+            const demoAccount = roleId === 'GUEST' ? null : demoAccounts[roleId];
+            const tooltip = demoAccount
+              ? `${cfg.label} (${demoAccount.phone}) — ${cfg.description}`
+              : `${cfg.label} — ${cfg.description}`;
 
             return (
               <button
                 key={roleId}
                 type="button"
-                title={`${cfg.label} — ${cfg.description}`}
-                onClick={() => setRole(roleId)}
-                className={`flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all ${
+                disabled={switchingRole !== null || isSyncing}
+                title={tooltip}
+                onClick={() => void handleRoleSwitch(roleId)}
+                className={`flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all disabled:cursor-wait ${
                   active
                     ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/90'
-                    : 'text-slate-600 hover:bg-white/60 hover:text-slate-900'
+                    : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 disabled:opacity-60'
                 }`}
               >
-                <span className={active ? ui.accentText : 'text-slate-400'}>{ui.icon}</span>
+                <span className={active ? ui.accentText : 'text-slate-400'}>
+                  {isSwitchingThis ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                  ) : (
+                    ui.icon
+                  )}
+                </span>
                 <span className="hidden xl:inline">{ui.displayLabel}</span>
                 <span className="xl:hidden">{ui.compactLabel}</span>
                 {badge && (
@@ -206,8 +247,60 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
           })}
         </nav>
 
-        {/* Right Controls: Clock + Role-specific Identity / Scope */}
+        {/* Right Controls: Live Sync Status + Refresh + Clock + Role-specific Identity / Scope */}
         <div className="order-2 flex items-center gap-2 lg:order-3">
+          {/* Live Connection Indicator & Manual Refresh */}
+          <div className="flex items-center gap-1">
+            <span
+              title={
+                apiError
+                  ? `Lỗi kết nối: ${apiError}`
+                  : busy
+                    ? 'Đang đồng bộ dữ liệu thực từ máy chủ TiDB Cloud'
+                    : 'Đã kết nối trực tiếp máy chủ FastAPI + TiDB Cloud'
+              }
+              className={`hidden items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-bold sm:inline-flex ${
+                apiError
+                  ? 'border-rose-200 bg-rose-50 text-rose-700'
+                  : busy
+                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                    : 'border-emerald-200 bg-emerald-50/70 text-emerald-700'
+              }`}
+            >
+              {apiError ? (
+                <>
+                  <WifiOff className="h-3 w-3" />
+                  <span className="hidden xl:inline">Mất kết nối</span>
+                </>
+              ) : busy ? (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span className="hidden xl:inline">Đang đồng bộ</span>
+                </>
+              ) : (
+                <>
+                  <span className="relative flex h-2 w-2">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
+                  </span>
+                  <Wifi className="h-3 w-3 xl:hidden" />
+                  <span className="hidden xl:inline">Live</span>
+                </>
+              )}
+            </span>
+
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={busy}
+              title="Làm mới dữ liệu"
+              aria-label="Làm mới dữ liệu"
+              className="inline-flex items-center justify-center rounded-lg border border-slate-200 bg-white p-1.5 text-slate-600 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 disabled:cursor-wait disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin text-emerald-600' : ''}`} />
+            </button>
+          </div>
+
           <div className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-600 2xl:flex">
             <Clock className="h-3.5 w-3.5 text-blue-600" />
             <span className="tabular-nums font-semibold text-slate-800">{clock}</span>
@@ -227,20 +320,28 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
             </button>
           )}
 
-          {/* CUSTOMER: User Name + Logout */}
+          {/* CUSTOMER: Real User Name + Logout */}
           {role === 'CUSTOMER' && (
             <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs">
-                <UserCheck className="h-3.5 w-3.5 text-emerald-600" />
+              <div
+                title={
+                  currentUser
+                    ? `${currentUser.fullName} • ${currentUser.phone}${currentUser.membershipTier ? ` (${currentUser.membershipTier})` : ''}`
+                    : displayUserName
+                }
+                className="flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs"
+              >
+                <UserCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
                 <span className="max-w-[140px] truncate font-bold text-slate-800">
-                  {customerProfile.name}
+                  {displayUserName}
                 </span>
               </div>
               <button
                 type="button"
-                onClick={logoutToGuest}
+                disabled={busy}
+                onClick={() => void logoutToGuest()}
                 title="Đăng xuất về chế độ Khách chưa đăng nhập"
-                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-60"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Đăng xuất</span>
@@ -248,27 +349,49 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
             </div>
           )}
 
-          {/* STAFF / BRANCH_MANAGER: Locked single-facility scope badge */}
-          {(role === 'STAFF' || role === 'BRANCH_MANAGER') && assignedFacility && (
-            <div
-              title={
-                role === 'STAFF'
-                  ? `Phạm vi bị khóa: Nhân viên trực sân chỉ xem và thao tác tại ${assignedFacility.name}.`
-                  : `Phạm vi bị khóa: Quản lý cơ sở chỉ quản trị dữ liệu thuộc ${assignedFacility.name}.`
-              }
-              className="flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50/80 px-3 py-1.5 text-xs font-semibold text-blue-900"
-            >
-              <Lock className="h-3.5 w-3.5 shrink-0 text-blue-600" />
-              <span className="hidden text-blue-700 sm:inline">
-                {role === 'STAFF' ? 'Cơ sở trực:' : 'Cơ sở quản lý:'}
-              </span>
-              <span className="font-extrabold">{assignedFacility.shortName}</span>
+          {/* STAFF / BRANCH_MANAGER: Real User Name + Locked single-facility scope badge */}
+          {(role === 'STAFF' || role === 'BRANCH_MANAGER') && (
+            <div className="flex items-center gap-1.5">
+              {currentUser?.fullName && (
+                <div
+                  title={`${currentUser.fullName} (${currentUser.phone})`}
+                  className="hidden items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 md:flex"
+                >
+                  <UserCheck className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+                  <span className="max-w-[120px] truncate">{currentUser.fullName}</span>
+                </div>
+              )}
+              {assignedFacility && (
+                <div
+                  title={
+                    role === 'STAFF'
+                      ? `Phạm vi bị khóa: Nhân viên trực sân chỉ xem và thao tác tại ${assignedFacility.name}.`
+                      : `Phạm vi bị khóa: Quản lý cơ sở chỉ quản trị dữ liệu thuộc ${assignedFacility.name}.`
+                  }
+                  className="flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50/80 px-3 py-1.5 text-xs font-semibold text-blue-900"
+                >
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+                  <span className="hidden text-blue-700 sm:inline">
+                    {role === 'STAFF' ? 'Cơ sở trực:' : 'Cơ sở quản lý:'}
+                  </span>
+                  <span className="font-extrabold">{assignedFacility.shortName}</span>
+                </div>
+              )}
             </div>
           )}
 
-          {/* SUPER_ADMIN: All-system badge + interactive facility scope dropdown */}
+          {/* SUPER_ADMIN: Real User Name + All-system badge + interactive facility scope dropdown */}
           {role === 'SUPER_ADMIN' && (
             <div className="flex items-center gap-2">
+              {currentUser?.fullName && (
+                <span
+                  title={`${currentUser.fullName} (${currentUser.phone})`}
+                  className="hidden items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-bold text-slate-700 xl:inline-flex"
+                >
+                  <UserCheck className="h-3.5 w-3.5 text-amber-600" />
+                  <span className="max-w-[120px] truncate">{currentUser.fullName}</span>
+                </span>
+              )}
               <span className="hidden items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 sm:inline-flex">
                 <Globe className="h-3.5 w-3.5 text-amber-600" />
                 Toàn hệ thống
@@ -357,6 +480,27 @@ export const Header: React.FC<HeaderProps> = ({ onOpenAuthModal }) => {
           </div>
         </div>
       </div>
+
+      {/* Live API Error Banner */}
+      {apiError && (
+        <div className="border-t border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800 sm:px-6">
+          <div className="mx-auto flex max-w-[1480px] items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-semibold">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" />
+              <span>{apiError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={busy}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-bold text-rose-700 transition hover:bg-rose-100 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} />
+              Thử lại
+            </button>
+          </div>
+        </div>
+      )}
     </header>
   );
 };

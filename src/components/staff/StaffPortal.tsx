@@ -13,6 +13,7 @@ import { useSportHub } from '../../context/SportHubContext';
 import type { Court, SportType } from '../../types';
 import {
   formatVND,
+  getAvailabilityKey,
   getBookingPosTotal,
   getNext7Days,
   getTodayISO,
@@ -32,6 +33,8 @@ export const StaffPortal: React.FC = () => {
     courts,
     bookings,
     maintenanceBlocks,
+    availabilityMap,
+    fetchAvailabilityForDate,
     createWalkInBooking,
   } = useSportHub();
 
@@ -70,6 +73,17 @@ export const StaffPortal: React.FC = () => {
 
   const [sportFilter, setSportFilter] = useState<'ALL' | SportType>('ALL');
   const [selectedDate, setSelectedDate] = useState(next7Days[0].iso);
+
+  // Fetch live availability from TiDB whenever facilityId or selectedDate changes
+  useEffect(() => {
+    if (!facilityId || !selectedDate) return;
+    void fetchAvailabilityForDate(facilityId, selectedDate);
+  }, [facilityId, selectedDate, fetchAvailabilityForDate]);
+
+  const currentAvailability = useMemo(
+    () => (facilityId ? availabilityMap[getAvailabilityKey(facilityId, selectedDate)] ?? null : null),
+    [availabilityMap, facilityId, selectedDate]
+  );
 
   // Selected booking in POS drawer
   const [selectedBookingId, setSelectedBookingId] = useState<string | null>(() => {
@@ -113,11 +127,11 @@ export const StaffPortal: React.FC = () => {
 
     const posRevenue = todayBookings
       .filter((b) => b.status !== 'CANCELLED' && b.status !== 'NO_SHOW')
-      .reduce((sum, b) => sum + getBookingPosTotal(b), 0);
+      .reduce((sum, b) => sum + (b.serviceSubtotal ?? getBookingPosTotal(b)), 0);
 
     const collectedTotal = todayBookings.reduce((sum, b) => {
       if (b.status === 'COMPLETED') {
-        return sum + b.totalCourtAmount + getBookingPosTotal(b);
+        return sum + (b.grandTotal ?? b.totalCourtAmount + (b.serviceSubtotal ?? getBookingPosTotal(b)));
       }
       if (b.status === 'CONFIRMED' || b.status === 'CHECKED_IN' || b.status === 'NO_SHOW') {
         return sum + b.depositPaid;
@@ -172,10 +186,12 @@ export const StaffPortal: React.FC = () => {
           {liveBookings.map((lb) => {
             const c = courts.find((x) => x.id === lb.courtId);
             const active = selectedBooking?.id === lb.id;
-            const due = Math.max(
-              0,
-              lb.totalCourtAmount + getBookingPosTotal(lb) - lb.depositPaid
-            );
+            const due =
+              lb.remainingAmount ??
+              Math.max(
+                0,
+                lb.totalCourtAmount + (lb.serviceSubtotal ?? getBookingPosTotal(lb)) - lb.depositPaid
+              );
             return (
               <button
                 key={lb.id}
@@ -359,6 +375,7 @@ export const StaffPortal: React.FC = () => {
             allCourts={courts}
             bookings={bookings}
             maintenanceBlocks={maintenanceBlocks}
+            availability={currentAvailability}
             selectedBookingId={selectedBooking?.id ?? null}
             onStaffEmptySlotClick={(court, slot) => setWalkInTarget({ court, slot })}
             onStaffBookingClick={(booking) => setSelectedBookingId(booking.id)}
@@ -392,8 +409,8 @@ export const StaffPortal: React.FC = () => {
           date={selectedDate}
           startSlot={walkInTarget.slot}
           onClose={() => setWalkInTarget(null)}
-          onSubmit={(params) => {
-            const res = createWalkInBooking({
+          onSubmit={async (params) => {
+            const res = await createWalkInBooking({
               courtId: walkInTarget.court.id,
               date: selectedDate,
               startSlot: walkInTarget.slot,

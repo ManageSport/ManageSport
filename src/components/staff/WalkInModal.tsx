@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, UserPlus, X } from 'lucide-react';
+import { CheckCircle2, Loader2, UserPlus, X } from 'lucide-react';
 import type { Court } from '../../types';
 import {
   calculatePriceBreakdown,
@@ -20,7 +20,7 @@ interface WalkInModalProps {
     customerName: string;
     customerPhone: string;
     autoCheckIn: boolean;
-  }) => { ok: boolean; error?: string };
+  }) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
 }
 
 export const WalkInModal: React.FC<WalkInModalProps> = ({
@@ -35,22 +35,32 @@ export const WalkInModal: React.FC<WalkInModalProps> = ({
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [autoCheckIn, setAutoCheckIn] = useState(true);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const breakdown = calculatePriceBreakdown(court, startSlot, slotCount, null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = onSubmit({
-      slotCount,
-      customerName,
-      customerPhone,
-      autoCheckIn,
-    });
-    if (!res.ok) {
-      setError(res.error ?? 'Không thể tạo đơn Walk-in.');
-    } else {
-      onClose();
+    if (isSubmitting) return;
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      const res = await onSubmit({
+        slotCount,
+        customerName,
+        customerPhone,
+        autoCheckIn,
+      });
+      if (!res.ok) {
+        setError(res.error ?? 'Không thể tạo đơn Walk-in.');
+      } else {
+        onClose();
+      }
+    } catch {
+      setError('Có lỗi xảy ra khi tạo đơn Walk-in. Vui lòng thử lại.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -76,8 +86,9 @@ export const WalkInModal: React.FC<WalkInModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
           >
             <X className="h-5 w-5" />
           </button>
@@ -170,17 +181,28 @@ export const WalkInModal: React.FC<WalkInModalProps> = ({
         <div className="mt-5 flex justify-end gap-2">
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
             Hủy
           </button>
           <button
             type="submit"
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+            disabled={isSubmitting}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            <CheckCircle2 className="h-4 w-4" />
-            Tạo đơn Walk-in
+            {isSubmitting ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Đang tạo đơn...
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="h-4 w-4" />
+                Tạo đơn Walk-in
+              </>
+            )}
           </button>
         </div>
       </form>

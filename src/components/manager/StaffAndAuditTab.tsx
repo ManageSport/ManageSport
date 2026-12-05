@@ -1,8 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Building2,
   ClipboardList,
+  Globe,
   Lock,
   Power,
+  RefreshCw,
   ShieldAlert,
   UserPlus,
   Users,
@@ -27,12 +30,25 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
     facilities,
     staffMembers,
     logs,
+    isSyncing,
+    refreshAllData,
     addStaffMember,
     toggleStaffActive,
     updateStaffRole,
   } = useSportHub();
 
   const isSuperAdmin = role === 'SUPER_ADMIN';
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const handleRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await refreshAllData();
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   // Scoped staff list
   const scopedStaff = useMemo(() => {
@@ -53,7 +69,7 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
 
   const scopedLogs = useMemo(() => {
     const base = !isSuperAdmin
-      ? logs.filter((l) => l.facilityId === assignedFacilityId)
+      ? logs.filter((l) => !l.facilityId || l.facilityId === assignedFacilityId)
       : effectiveFacilityId === 'ALL'
         ? logs
         : logs.filter((l) => l.facilityId === effectiveFacilityId);
@@ -61,6 +77,18 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
     if (logFilter === 'ALL') return base;
     return base.filter((l) => l.category === logFilter);
   }, [isSuperAdmin, logs, assignedFacilityId, effectiveFacilityId, logFilter]);
+
+  const scopeLabel = useMemo(() => {
+    if (!isSuperAdmin) {
+      const fac = facilities.find((f) => f.id === assignedFacilityId);
+      return fac ? `Chi nhánh: ${fac.shortName}` : 'Chi nhánh phụ trách';
+    }
+    if (effectiveFacilityId === 'ALL') {
+      return `Toàn hệ thống (${facilities.length} cơ sở)`;
+    }
+    const fac = facilities.find((f) => f.id === effectiveFacilityId);
+    return fac ? `Chi nhánh: ${fac.shortName}` : `Cơ sở #${effectiveFacilityId}`;
+  }, [isSuperAdmin, effectiveFacilityId, assignedFacilityId, facilities]);
 
   // Add staff form
   const [name, setName] = useState('');
@@ -122,6 +150,34 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
 
   return (
     <div className="space-y-5">
+      {/* Live Scope & Refresh Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1 font-bold text-emerald-700">
+            <span className="h-2 w-2 rounded-full bg-emerald-500" />
+            Đồng bộ từ TiDB (GET /users &amp; /audit-logs)
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 font-bold text-slate-700">
+            {effectiveFacilityId === 'ALL' && isSuperAdmin ? (
+              <Globe className="h-3.5 w-3.5 text-violet-600" />
+            ) : (
+              <Building2 className="h-3.5 w-3.5 text-blue-600" />
+            )}
+            {scopeLabel}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          disabled={isRefreshing || isSyncing}
+          onClick={() => void handleRefresh()}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-800 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing || isSyncing ? 'animate-spin' : ''}`} />
+          {isRefreshing ? 'Đang tải lại...' : 'Làm mới dữ liệu'}
+        </button>
+      </div>
+
       {/* Staff Management Section */}
       {roleConfig.canManageStaff && (
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -288,7 +344,14 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
                     return (
                       <tr key={st.id} className="hover:bg-slate-50/70">
                         <td className="py-3 pr-3">
-                          <p className="font-bold text-slate-900">{st.name}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-bold text-slate-900">{st.name}</p>
+                            {st.userId != null && (
+                              <span className="tabular-nums rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-500">
+                                #{st.userId}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-[11px] text-slate-500">
                             {st.email} • <span className="tabular-nums">{st.phone}</span>
                           </p>
@@ -462,9 +525,19 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
                         <span className="rounded-md bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-bold text-slate-700">
                           {log.category}
                         </span>
-                        {fac && (
+                        {fac ? (
                           <span className="rounded-md bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-blue-700">
                             {fac.shortName}
+                          </span>
+                        ) : (
+                          <span className="rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-bold text-violet-700">
+                            Toàn hệ thống
+                          </span>
+                        )}
+                        {log.entityType && (
+                          <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                            {log.entityType}
+                            {log.entityId != null ? ` #${log.entityId}` : ''}
                           </span>
                         )}
                         <span className="font-bold text-slate-900">{log.action}</span>
@@ -472,7 +545,9 @@ export const StaffAndAuditTab: React.FC<StaffAndAuditTabProps> = ({ effectiveFac
                         <span className="font-medium text-slate-600">{log.actor}</span>
                       </div>
                       <span className="tabular-nums text-[11px] text-slate-400">
-                        {new Date(log.timestamp).toLocaleTimeString('vi-VN', {
+                        {new Date(log.timestamp).toLocaleString('vi-VN', {
+                          day: '2-digit',
+                          month: '2-digit',
                           hour: '2-digit',
                           minute: '2-digit',
                           second: '2-digit',

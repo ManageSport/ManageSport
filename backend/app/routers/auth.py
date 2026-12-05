@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
-from sqlalchemy import or_, select
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from ..config import ACCESS_TOKEN_TTL_MINUTES, API_PREFIX
 from ..db import get_db
-from ..deps import get_optional_user, get_trace_id
-from ..errors import ApiError, success
+from ..deps import get_optional_user, get_trace_id, pagination_params, require_facility_access
+from ..errors import ApiError, paginated, success
 from ..models import User
 from ..schemas import (
     LoginRequest,
@@ -20,14 +20,18 @@ from ..schemas import (
 )
 from ..security import (
     CurrentUser,
+    MANAGER_ROLES,
+    SUPER_ADMIN_ROLES,
     create_token,
     decode_token,
     get_current_user,
     hash_password,
     is_token_revoked,
+    require_roles,
     revoke_token,
     verify_password,
 )
+from ..timeutil import paginate
 
 router = APIRouter(prefix=f"{API_PREFIX}", tags=["Nhóm 1 · Xác thực & Tài khoản"])
 
@@ -175,3 +179,60 @@ def update_me(
     db.commit()
     db.refresh(db_user)
     return success(_user_payload(db_user), get_trace_id(request))
+
+
+@router.get("/users", summary="Danh sách nhân sự / tài khoản (theo quyền và phạm vi cơ sở)")
+def list_users(
+    request: Request,
+    facility_id: int | None = Query(default=None, description="Lọc theo cơ sở"),
+    role: str | None = Query(default=None, description="ADMIN/SUPER_ADMIN/MANAGER/BRANCH_MANAGER/STAFF/CUSTOMER"),
+    status: str | None = Query(default=None, description="ACTIVE/DISABLED"),
+    search: str | None = Query(default=None, description="Tìm theo họ tên, SĐT hoặc email"),
+    pagination: tuple[int, int] = Depends(pagination_params),
+    user: CurrentUser = Depends(require_roles("MANAGER", "ADMIN")),
+    db: Session = Depends(get_db),
+):
+    page, limit = pagination
+    query = select(User)
+
+    normalized_role = role.strip().upper() if role and role.strip() else None
+    if user.role not in SUPER_ADMIN_ROLES:
+        if facility_id is not None:
+            require_facility_access(user, facility_id)
+        if normalized_role == "CUSTOMER":
+            query = query.where(User.role == "CUSTOMER")
+        else:
+            query = query.where(User.facility_id == user.facility_id)
+    elif facility_id is not None:
+        query = query.where(User.facility_id == facility_id)
+
+    if normalized_role:
+        if normalized_role in SUPER_ADMIN_ROLES:
+            query = query.where(User.role.in_(SUPER_ADMIN_ROLES))
+        elif normalized_role in MANAGER_ROLES:
+            query = query.where(User.role.in_(MANAGER_ROLES))
+        else:
+            query = query.where(User.role == normalized_role)
+
+    if status and status.strip():
+        query = query.where(User.status == status.strip().upper())
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                User.full_name.ilike(pattern),
+                User.phone.ilike(pattern),
+                User.email.ilike(pattern),
+            )
+        )
+
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(
+        query.order_by(User.id.asc()).offset((page - 1) * limit).limit(limit)
+    ).all()
+    return paginated(
+        [_user_payload(item) for item in rows],
+        paginate(page, limit, total),
+        get_trace_id(request),
+    )

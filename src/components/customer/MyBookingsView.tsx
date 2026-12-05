@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  Loader2,
   Lock,
   LogIn,
   MapPin,
@@ -34,11 +36,15 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
     useSportHub();
 
   const [cancelTarget, setCancelTarget] = useState<Booking | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
   const [rescheduleTarget, setRescheduleTarget] = useState<Booking | null>(null);
   const [resDate, setResDate] = useState('');
   const [resCourtId, setResCourtId] = useState('');
   const [resStartSlot, setResStartSlot] = useState(24);
   const [resError, setResError] = useState<string | null>(null);
+  const [isRescheduling, setIsRescheduling] = useState(false);
 
   const next7Days = useMemo(() => getNext7Days(), []);
 
@@ -50,27 +56,56 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
     [bookings]
   );
 
+  const openCancel = (b: Booking) => {
+    setCancelTarget(b);
+    setCancelError(null);
+    setIsCancelling(false);
+  };
+
+  const handleConfirmCancel = async () => {
+    if (!cancelTarget || isCancelling) return;
+    setIsCancelling(true);
+    setCancelError(null);
+    try {
+      const res = await cancelBooking(cancelTarget.id);
+      if (!res.ok) {
+        setCancelError(res.error ?? 'Không thể hủy đơn đặt sân.');
+      } else {
+        setCancelTarget(null);
+      }
+    } finally {
+      setIsCancelling(false);
+    }
+  };
+
   const openReschedule = (b: Booking) => {
     setRescheduleTarget(b);
     setResDate(b.date);
     setResCourtId(b.courtId);
     setResStartSlot(b.startSlot);
     setResError(null);
+    setIsRescheduling(false);
   };
 
-  const handleConfirmReschedule = () => {
-    if (!rescheduleTarget) return;
-    const res = rescheduleBooking(
-      rescheduleTarget.id,
-      resCourtId,
-      resDate,
-      resStartSlot,
-      rescheduleTarget.slotCount
-    );
-    if (!res.ok) {
-      setResError(res.error ?? 'Không thể đổi lịch.');
-    } else {
-      setRescheduleTarget(null);
+  const handleConfirmReschedule = async () => {
+    if (!rescheduleTarget || isRescheduling) return;
+    setIsRescheduling(true);
+    setResError(null);
+    try {
+      const res = await rescheduleBooking(
+        rescheduleTarget.id,
+        resCourtId,
+        resDate,
+        resStartSlot,
+        rescheduleTarget.slotCount
+      );
+      if (!res.ok) {
+        setResError(res.error ?? 'Không thể đổi lịch.');
+      } else {
+        setRescheduleTarget(null);
+      }
+    } finally {
+      setIsRescheduling(false);
     }
   };
 
@@ -110,6 +145,12 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
         return (
           <span className="rounded-full bg-slate-200 px-2.5 py-1 text-xs font-bold text-slate-700">
             Vắng mặt (No-show)
+          </span>
+        );
+      case 'EXPIRED':
+        return (
+          <span className="rounded-full bg-slate-200 px-2.5 py-1 text-xs font-bold text-slate-600">
+            Hết hạn giữ chỗ
           </span>
         );
     }
@@ -292,7 +333,7 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCancelTarget(b)}
+                      onClick={() => openCancel(b)}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3.5 py-2 text-xs font-bold text-rose-600 transition hover:bg-rose-50"
                     >
                       <XCircle className="h-3.5 w-3.5" />
@@ -322,8 +363,9 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
               </div>
               <button
                 type="button"
+                disabled={isCancelling}
                 onClick={() => setCancelTarget(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -349,36 +391,44 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
               <p>• &lt; 6 giờ trước giờ chơi: Mất 100% tiền cọc.</p>
             </div>
 
+            {cancelError && (
+              <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                <span>{cancelError}</span>
+              </div>
+            )}
+
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
+                disabled={isCancelling}
                 onClick={() => setCancelTarget(null)}
-                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
               >
                 Giữ lại đơn
               </button>
               {cancelEval.tier === 'RESCHEDULE_ONLY' && (
                 <button
                   type="button"
+                  disabled={isCancelling}
                   onClick={() => {
                     const target = cancelTarget;
                     setCancelTarget(null);
                     openReschedule(target);
                   }}
-                  className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+                  className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:opacity-60"
                 >
                   Đổi lịch thay vì hủy
                 </button>
               )}
               <button
                 type="button"
-                onClick={() => {
-                  cancelBooking(cancelTarget.id);
-                  setCancelTarget(null);
-                }}
-                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700"
+                disabled={isCancelling}
+                onClick={() => void handleConfirmCancel()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white hover:bg-rose-700 disabled:cursor-wait disabled:bg-rose-400"
               >
-                Xác nhận hủy
+                {isCancelling && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {isCancelling ? 'Đang hủy...' : 'Xác nhận hủy'}
               </button>
             </div>
           </div>
@@ -400,8 +450,9 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
               </div>
               <button
                 type="button"
+                disabled={isRescheduling}
                 onClick={() => setRescheduleTarget(null)}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 disabled:opacity-50"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -411,12 +462,13 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
               <div>
                 <label className="mb-1 block font-semibold text-slate-700">Chọn ngày mới</label>
                 <select
+                  disabled={isRescheduling}
                   value={resDate}
                   onChange={(e) => {
                     setResDate(e.target.value);
                     setResError(null);
                   }}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-medium text-slate-900 outline-none focus:border-blue-500 focus:bg-white"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-medium text-slate-900 outline-none focus:border-blue-500 focus:bg-white disabled:opacity-60"
                 >
                   {next7Days.map((d) => (
                     <option key={d.iso} value={d.iso}>
@@ -429,12 +481,13 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
               <div>
                 <label className="mb-1 block font-semibold text-slate-700">Chọn sân</label>
                 <select
+                  disabled={isRescheduling}
                   value={resCourtId}
                   onChange={(e) => {
                     setResCourtId(e.target.value);
                     setResError(null);
                   }}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-medium text-slate-900 outline-none focus:border-blue-500 focus:bg-white"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-medium text-slate-900 outline-none focus:border-blue-500 focus:bg-white disabled:opacity-60"
                 >
                   {rescheduleCourtOptions.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -449,12 +502,13 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
                   Giờ bắt đầu mới
                 </label>
                 <select
+                  disabled={isRescheduling}
                   value={resStartSlot}
                   onChange={(e) => {
                     setResStartSlot(Number(e.target.value));
                     setResError(null);
                   }}
-                  className="tabular-nums w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-semibold text-slate-900 outline-none focus:border-blue-500 focus:bg-white"
+                  className="tabular-nums w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 font-semibold text-slate-900 outline-none focus:border-blue-500 focus:bg-white disabled:opacity-60"
                 >
                   {Array.from(
                     { length: TOTAL_SLOTS - rescheduleTarget.slotCount + 1 },
@@ -468,8 +522,9 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
               </div>
 
               {resError && (
-                <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-700">
-                  {resError}
+                <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 font-semibold text-rose-700">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                  <span>{resError}</span>
                 </div>
               )}
             </div>
@@ -477,18 +532,24 @@ export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal 
             <div className="mt-5 flex justify-end gap-2">
               <button
                 type="button"
+                disabled={isRescheduling}
                 onClick={() => setRescheduleTarget(null)}
-                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
               >
                 Đóng
               </button>
               <button
                 type="button"
-                onClick={handleConfirmReschedule}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700"
+                disabled={isRescheduling}
+                onClick={() => void handleConfirmReschedule()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-700 disabled:cursor-wait disabled:bg-blue-400"
               >
-                <CheckCircle2 className="h-4 w-4" />
-                Lưu lịch mới
+                {isRescheduling ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4" />
+                )}
+                {isRescheduling ? 'Đang lưu...' : 'Lưu lịch mới'}
               </button>
             </div>
           </div>

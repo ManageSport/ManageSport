@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -295,5 +295,29 @@ def check_out(
         enforce_facility_scope(user, booking.facility_id)
         booking_service.check_out(db, user, booking, payload, request)
         data = booking_detail(db, booking)
+        db.commit()
+    return success(data, get_trace_id(request))
+
+
+# --------------------------------------------------------------------------- 11. no-show
+@router.post("/bookings/{booking_id}/no-show", summary="Đánh dấu khách không đến (No-show, giữ cọc)")
+def mark_no_show_endpoint(
+    booking_id: int,
+    request: Request,
+    payload: CancelRequest | None = Body(default=None),
+    user: CurrentUser = Depends(require_roles("STAFF", "MANAGER", "ADMIN")),
+    db: Session = Depends(get_db),
+):
+    with serialized_write():
+        booking = get_booking_or_404(db, booking_id)
+        enforce_facility_scope(user, booking.facility_id)
+        booking_service.mark_no_show(
+            db,
+            user,
+            booking,
+            reason=payload.reason if payload else None,
+            request=request,
+        )
+        data = booking_summary(db, booking)
         db.commit()
     return success(data, get_trace_id(request))

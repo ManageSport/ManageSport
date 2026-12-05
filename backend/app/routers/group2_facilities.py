@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -27,7 +27,7 @@ from ..schemas import (
     FacilityCreate,
     FacilityUpdate,
 )
-from ..security import CurrentUser, get_current_user
+from ..security import CurrentUser, enforce_facility_scope, get_current_user, require_roles
 from ..timeutil import combine, hhmm_to_minutes, iso, now_naive
 
 router = APIRouter(prefix="/api/v1", tags=["Group 2 - Facilities & Courts"])
@@ -96,8 +96,8 @@ def _court_payload(db: Session, court: Court) -> dict:
     return payload
 
 
-def _block_payload(block: CourtBlock, facility_id: int) -> dict:
-    return {
+def _block_payload(block: CourtBlock, facility_id: int, court_name: str | None = None) -> dict:
+    payload = {
         "block_id": block.id,
         "court_id": block.court_id,
         "facility_id": facility_id,
@@ -107,6 +107,9 @@ def _block_payload(block: CourtBlock, facility_id: int) -> dict:
         "created_by": block.created_by,
         "created_at": iso(block.created_at),
     }
+    if court_name is not None:
+        payload["court_name"] = court_name
+    return payload
 
 
 def _get_court_or_404(db: Session, court_id: int) -> Court:
@@ -389,6 +392,37 @@ def update_court(
     )
     db.commit()
     return success(after, get_trace_id(request))
+
+
+# --------------------------------------------------------------------------- 5a. List Court Blocks
+@router.get("/facilities/{facility_id}/court-blocks", summary="Danh sách lịch khóa sân (bảo trì/sự kiện) theo cơ sở")
+def list_court_blocks(
+    facility_id: int,
+    request: Request,
+    court_id: int | None = Query(default=None, description="Lọc theo sân cụ thể"),
+    date_from: date | None = Query(default=None, description="Lọc từ ngày (YYYY-MM-DD)"),
+    date_to: date | None = Query(default=None, description="Lọc đến ngày (YYYY-MM-DD)"),
+    user: CurrentUser = Depends(require_roles("STAFF", "MANAGER", "ADMIN")),
+    db: Session = Depends(get_db),
+):
+    get_facility_or_404(db, facility_id)
+    enforce_facility_scope(user, facility_id)
+
+    stmt = (
+        select(CourtBlock, Court)
+        .join(Court, Court.id == CourtBlock.court_id)
+        .where(Court.facility_id == facility_id)
+    )
+    if court_id is not None:
+        stmt = stmt.where(CourtBlock.court_id == court_id)
+    if date_from is not None:
+        stmt = stmt.where(CourtBlock.end_at > combine(date_from, 0))
+    if date_to is not None:
+        stmt = stmt.where(CourtBlock.start_at < combine(date_to + timedelta(days=1), 0))
+
+    rows = db.execute(stmt.order_by(CourtBlock.start_at.desc(), CourtBlock.id.desc())).all()
+    data = [_block_payload(block, facility_id, court_name=court.name) for block, court in rows]
+    return success(data, get_trace_id(request))
 
 
 # --------------------------------------------------------------------------- 5. Create Court Block
