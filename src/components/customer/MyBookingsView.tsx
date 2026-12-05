@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  Lock,
+  LogIn,
   MapPin,
   RefreshCw,
   ShieldCheck,
@@ -23,8 +25,13 @@ import {
   TOTAL_SLOTS,
 } from '../../utils/timeAndPrice';
 
-export const MyBookingsView: React.FC = () => {
-  const { bookings, courts, facilities, cancelBooking, rescheduleBooking } = useSportHub();
+interface MyBookingsViewProps {
+  onOpenAuthModal?: (reason?: string) => void;
+}
+
+export const MyBookingsView: React.FC<MyBookingsViewProps> = ({ onOpenAuthModal }) => {
+  const { role, systemPolicy, bookings, courts, facilities, cancelBooking, rescheduleBooking } =
+    useSportHub();
 
   const [cancelTarget, setCancelTarget] = useState<Booking | null>(null);
   const [rescheduleTarget, setRescheduleTarget] = useState<Booking | null>(null);
@@ -72,7 +79,7 @@ export const MyBookingsView: React.FC = () => {
       case 'HOLDING':
         return (
           <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-bold text-amber-800">
-            Đang giữ chỗ 10p
+            Đang giữ chỗ {systemPolicy.holdMinutes}p
           </span>
         );
       case 'CONFIRMED':
@@ -99,6 +106,12 @@ export const MyBookingsView: React.FC = () => {
             Đã hủy
           </span>
         );
+      case 'NO_SHOW':
+        return (
+          <span className="rounded-full bg-slate-200 px-2.5 py-1 text-xs font-bold text-slate-700">
+            Vắng mặt (No-show)
+          </span>
+        );
     }
   };
 
@@ -110,6 +123,33 @@ export const MyBookingsView: React.FC = () => {
       })
     : [];
 
+  if (role === 'GUEST') {
+    return (
+      <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-600">
+          <Lock className="h-6 w-6" />
+        </div>
+        <h3 className="mt-4 text-lg font-extrabold text-slate-900">
+          Đăng nhập để xem & quản lý đơn của bạn
+        </h3>
+        <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
+          Khách chưa đăng nhập chỉ có thể xem lưới lịch trống và ước tính chi phí. Đăng nhập tài
+          khoản Khách hàng để theo dõi đơn đã đặt, đổi lịch miễn phí hoặc yêu cầu hoàn cọc.
+        </p>
+        <button
+          type="button"
+          onClick={() =>
+            onOpenAuthModal?.('Đăng nhập tài khoản khách hàng để xem & quản lý đơn đặt sân')
+          }
+          className="mt-5 inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-extrabold text-white shadow-sm shadow-emerald-600/20 transition hover:bg-emerald-700"
+        >
+          <LogIn className="h-4 w-4" />
+          Đăng nhập / Đăng ký ngay
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
       {/* Refund Policy Banner */}
@@ -117,21 +157,29 @@ export const MyBookingsView: React.FC = () => {
         <div className="flex items-start gap-2.5 rounded-xl bg-emerald-50/70 p-3">
           <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
           <div className="text-xs">
-            <p className="font-bold text-emerald-900">Hủy trước ≥ 24 giờ</p>
+            <p className="font-bold text-emerald-900">
+              Hủy trước ≥ {systemPolicy.freeRefundHours} giờ
+            </p>
             <p className="mt-0.5 text-emerald-700">Hoàn 100% tiền cọc về tài khoản</p>
           </div>
         </div>
         <div className="flex items-start gap-2.5 rounded-xl bg-blue-50/70 p-3">
           <RefreshCw className="mt-0.5 h-5 w-5 shrink-0 text-blue-600" />
           <div className="text-xs">
-            <p className="font-bold text-blue-900">Trước 6 – 24 giờ</p>
-            <p className="mt-0.5 text-blue-700">Hỗ trợ đổi lịch miễn phí 1 lần</p>
+            <p className="font-bold text-blue-900">
+              Trước {systemPolicy.rescheduleMinHours} – {systemPolicy.freeRefundHours} giờ
+            </p>
+            <p className="mt-0.5 text-blue-700">
+              Hỗ trợ đổi lịch miễn phí tối đa {systemPolicy.maxReschedules} lần
+            </p>
           </div>
         </div>
         <div className="flex items-start gap-2.5 rounded-xl bg-rose-50/70 p-3">
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
           <div className="text-xs">
-            <p className="font-bold text-rose-900">Hủy sát giờ &lt; 6 giờ</p>
+            <p className="font-bold text-rose-900">
+              Hủy sát giờ &lt; {systemPolicy.rescheduleMinHours} giờ
+            </p>
             <p className="mt-0.5 text-rose-700">Không hoàn tiền cọc đã thanh toán</p>
           </div>
         </div>

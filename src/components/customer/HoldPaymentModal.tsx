@@ -10,6 +10,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { useSportHub } from '../../context/SportHubContext';
 import type { Booking, Court } from '../../types';
 import { formatDateVN, formatSlotRange, formatVND } from '../../utils/timeAndPrice';
 
@@ -26,7 +27,9 @@ export const HoldPaymentModal: React.FC<HoldPaymentModalProps> = ({
   onConfirmPayment,
   onCancelHold,
 }) => {
-  const [secondsLeft, setSecondsLeft] = useState(600); // 10 minutes
+  const { systemPolicy } = useSportHub();
+  const holdMinutes = systemPolicy.holdMinutes || 10;
+  const [secondsLeft, setSecondsLeft] = useState(() => holdMinutes * 60);
   const [simAlert, setSimAlert] = useState<'NONE' | 'SLOT_TAKEN' | 'HOLD_LIMIT'>('NONE');
   const [copied, setCopied] = useState(false);
 
@@ -73,7 +76,7 @@ export const HoldPaymentModal: React.FC<HoldPaymentModalProps> = ({
             </div>
             <div>
               <h3 className="text-base font-bold text-slate-900">
-                Đang giữ chỗ 10 phút ({bookings.length} buổi)
+                Đang giữ chỗ {holdMinutes} phút ({bookings.length} buổi)
               </h3>
               <p className="text-xs text-slate-600">
                 Slot đã tạm khóa màu vàng trên lưới lịch chờ bạn hoàn tất cọc

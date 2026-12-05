@@ -11,6 +11,7 @@ import {
   ReceiptText,
   ShoppingBag,
   Sparkles,
+  UserX,
   X,
 } from 'lucide-react';
 import { useSportHub } from '../../context/SportHubContext';
@@ -30,10 +31,12 @@ interface StaffPosDrawerProps {
 
 export const StaffPosDrawer: React.FC<StaffPosDrawerProps> = ({ booking, onClose }) => {
   const {
+    roleConfig,
     courts,
     facilities,
     posProducts,
     checkInBooking,
+    markNoShow,
     moveBookingCourt,
     extendBooking,
     addPosItem,
@@ -46,7 +49,7 @@ export const StaffPosDrawer: React.FC<StaffPosDrawerProps> = ({ booking, onClose
   const [showMoveSelect, setShowMoveSelect] = useState(false);
   const [showInvoice, setShowInvoice] = useState(false);
 
-  if (!booking) {
+  if (!booking || booking.status === 'NO_SHOW' || booking.status === 'CANCELLED' || booking.status === 'COMPLETED') {
     return (
       <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
         <ShoppingBag className="h-10 w-10 text-slate-300" />
@@ -54,8 +57,8 @@ export const StaffPosDrawer: React.FC<StaffPosDrawerProps> = ({ booking, onClose
           Chưa chọn đơn điều phối / POS
         </p>
         <p className="mt-1 text-xs leading-relaxed text-slate-500">
-          Bấm vào một khung giờ đã đặt hoặc đang chơi (Live) trên lưới để Check-in, đổi sân, gia hạn
-          giờ, gọi nước/thuê đồ POS và xuất hóa đơn Check-out.
+          Bấm vào một khung giờ đã đặt hoặc đang chơi (Live) trên lưới để Check-in, đánh dấu
+          No-show, đổi sân, gia hạn giờ, gọi nước/thuê đồ POS và xuất hóa đơn Check-out.
         </p>
       </div>
     );
@@ -157,6 +160,20 @@ export const StaffPosDrawer: React.FC<StaffPosDrawerProps> = ({ booking, onClose
             >
               <CheckCircle2 className="h-4 w-4" />
               Check-in vào sân
+            </button>
+          )}
+          {booking.status === 'CONFIRMED' && roleConfig.canMarkNoShow && (
+            <button
+              type="button"
+              title="Đánh dấu khách không đến sau giờ quy định"
+              onClick={() => {
+                markNoShow(booking.id);
+                onClose();
+              }}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 transition hover:bg-rose-100"
+            >
+              <UserX className="h-3.5 w-3.5" />
+              Đánh dấu NO_SHOW
             </button>
           )}
           <button

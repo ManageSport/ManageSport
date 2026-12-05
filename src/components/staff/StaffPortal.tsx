@@ -1,11 +1,21 @@
-import React, { useMemo, useState } from 'react';
-import { CalendarDays, MapPin, Radio, UserPlus } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Banknote,
+  CalendarDays,
+  CheckCircle2,
+  Coffee,
+  Lock,
+  MapPin,
+  Radio,
+  UserPlus,
+} from 'lucide-react';
 import { useSportHub } from '../../context/SportHubContext';
 import type { Court, SportType } from '../../types';
 import {
   formatVND,
   getBookingPosTotal,
   getNext7Days,
+  getTodayISO,
   SPORT_META,
 } from '../../utils/timeAndPrice';
 import { StatusLegend } from '../shared/StatusLegend';
@@ -15,6 +25,9 @@ import { WalkInModal } from './WalkInModal';
 
 export const StaffPortal: React.FC = () => {
   const {
+    roleConfig,
+    assignedFacilityId,
+    adminFacilityFilter,
     facilities,
     courts,
     bookings,
@@ -23,13 +36,46 @@ export const StaffPortal: React.FC = () => {
   } = useSportHub();
 
   const next7Days = useMemo(() => getNext7Days(), []);
-  const [facilityId, setFacilityId] = useState(facilities[0].id);
+  const todayISO = useMemo(() => getTodayISO(), []);
+
+  const [superAdminFacilityId, setSuperAdminFacilityId] = useState<string>(() => {
+    if (
+      adminFacilityFilter !== 'ALL' &&
+      facilities.some((f) => f.id === adminFacilityFilter)
+    ) {
+      return adminFacilityFilter;
+    }
+    return facilities[0]?.id ?? '';
+  });
+
+  useEffect(() => {
+    if (roleConfig.facilityScope !== 'all') return;
+    if (
+      adminFacilityFilter !== 'ALL' &&
+      facilities.some((f) => f.id === adminFacilityFilter)
+    ) {
+      setSuperAdminFacilityId(adminFacilityFilter);
+    } else if (!facilities.some((f) => f.id === superAdminFacilityId) && facilities[0]) {
+      setSuperAdminFacilityId(facilities[0].id);
+    }
+  }, [roleConfig.facilityScope, adminFacilityFilter, facilities, superAdminFacilityId]);
+
+  const facilityId =
+    roleConfig.facilityScope === 'all' ? superAdminFacilityId : assignedFacilityId;
+
+  const currentFacility = useMemo(
+    () => facilities.find((f) => f.id === facilityId) ?? facilities[0],
+    [facilities, facilityId]
+  );
+
   const [sportFilter, setSportFilter] = useState<'ALL' | SportType>('ALL');
   const [selectedDate, setSelectedDate] = useState(next7Days[0].iso);
 
   // Selected booking in POS drawer
   const [selectedBookingId, setSelectedBookingId] = useState<string | null>(() => {
-    const firstLive = bookings.find((b) => b.status === 'CHECKED_IN');
+    const firstLive = bookings.find(
+      (b) => b.facilityId === facilityId && b.status === 'CHECKED_IN'
+    );
     return firstLive?.id ?? null;
   });
 
@@ -54,17 +100,53 @@ export const StaffPortal: React.FC = () => {
     [bookings, facilityId]
   );
 
+  const shiftStats = useMemo(() => {
+    const todayBookings = bookings.filter(
+      (b) => b.facilityId === facilityId && b.date === todayISO
+    );
+
+    const liveCount = todayBookings.filter((b) => b.status === 'CHECKED_IN').length;
+    const walkInCount = todayBookings.filter(
+      (b) => b.isWalkIn && b.status !== 'CANCELLED' && b.status !== 'NO_SHOW'
+    ).length;
+    const completedCount = todayBookings.filter((b) => b.status === 'COMPLETED').length;
+
+    const posRevenue = todayBookings
+      .filter((b) => b.status !== 'CANCELLED' && b.status !== 'NO_SHOW')
+      .reduce((sum, b) => sum + getBookingPosTotal(b), 0);
+
+    const collectedTotal = todayBookings.reduce((sum, b) => {
+      if (b.status === 'COMPLETED') {
+        return sum + b.totalCourtAmount + getBookingPosTotal(b);
+      }
+      if (b.status === 'CONFIRMED' || b.status === 'CHECKED_IN' || b.status === 'NO_SHOW') {
+        return sum + b.depositPaid;
+      }
+      return sum;
+    }, 0);
+
+    return {
+      liveCount,
+      walkInCount,
+      completedCount,
+      posRevenue,
+      collectedTotal,
+    };
+  }, [bookings, facilityId, todayISO]);
+
   const selectedBooking = useMemo(
     () =>
       selectedBookingId
         ? bookings.find(
             (b) =>
               b.id === selectedBookingId &&
+              b.facilityId === facilityId &&
               b.status !== 'COMPLETED' &&
-              b.status !== 'CANCELLED'
+              b.status !== 'CANCELLED' &&
+              b.status !== 'NO_SHOW'
           ) ?? null
         : null,
-    [bookings, selectedBookingId]
+    [bookings, facilityId, selectedBookingId]
   );
 
   return (
@@ -113,23 +195,112 @@ export const StaffPortal: React.FC = () => {
         </div>
       </div>
 
+      {/* Current Shift Summary Bar */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+            Tóm tắt ca trực hiện tại • Hôm nay
+          </span>
+          {currentFacility && (
+            <span className="text-[11px] font-semibold text-slate-500">
+              {currentFacility.name}
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/60 px-3 py-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
+              <Radio className="h-3.5 w-3.5 animate-pulse" />
+              <span>Đang chơi (Live)</span>
+            </div>
+            <p className="tabular-nums mt-1 text-lg font-extrabold text-emerald-900">
+              {shiftStats.liveCount}
+              <span className="ml-1 text-xs font-semibold text-emerald-700">sân</span>
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-blue-200/80 bg-blue-50/60 px-3 py-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-blue-700">
+              <UserPlus className="h-3.5 w-3.5" />
+              <span>Đơn Walk-in hôm nay</span>
+            </div>
+            <p className="tabular-nums mt-1 text-lg font-extrabold text-blue-900">
+              {shiftStats.walkInCount}
+              <span className="ml-1 text-xs font-semibold text-blue-700">đơn</span>
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+              <CheckCircle2 className="h-3.5 w-3.5 text-slate-500" />
+              <span>Đã Check-out</span>
+            </div>
+            <p className="tabular-nums mt-1 text-lg font-extrabold text-slate-900">
+              {shiftStats.completedCount}
+              <span className="ml-1 text-xs font-semibold text-slate-500">đơn</span>
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-amber-200/80 bg-amber-50/60 px-3 py-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800">
+              <Coffee className="h-3.5 w-3.5 text-amber-600" />
+              <span>Tiền dịch vụ POS</span>
+            </div>
+            <p className="tabular-nums mt-1 text-base font-extrabold text-amber-950 sm:text-lg">
+              {formatVND(shiftStats.posRevenue)}
+            </p>
+          </div>
+
+          <div className="col-span-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-white sm:col-span-1">
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+              <Banknote className="h-3.5 w-3.5 text-emerald-400" />
+              <span>Thực thu trong ca</span>
+            </div>
+            <p className="tabular-nums mt-1 text-base font-extrabold text-emerald-400 sm:text-lg">
+              {formatVND(shiftStats.collectedTotal)}
+            </p>
+          </div>
+        </div>
+      </div>
+
       {/* Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5">
-            <MapPin className="h-4 w-4 text-emerald-600" />
-            <select
-              value={facilityId}
-              onChange={(e) => setFacilityId(e.target.value)}
-              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+          {roleConfig.facilityScope === 'single_assigned' ? (
+            <div
+              title="Nhân viên chỉ được điều phối tại cơ sở được gán"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900"
             >
-              {facilities.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
-          </div>
+              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>Cơ sở trực được gán: {currentFacility?.name}</span>
+            </div>
+          ) : roleConfig.facilityScope === 'single_managed' ? (
+            <div
+              title="Quản lý cơ sở chỉ điều phối tại cơ sở phụ trách"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+              <span>Cơ sở quản lý: {currentFacility?.name}</span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <MapPin className="h-4 w-4 text-emerald-600" />
+              <select
+                value={facilityId}
+                onChange={(e) => {
+                  setSuperAdminFacilityId(e.target.value);
+                  setSelectedBookingId(null);
+                }}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-900 outline-none focus:border-emerald-500"
+              >
+                {facilities.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-1">
             <button

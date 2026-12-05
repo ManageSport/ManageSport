@@ -193,7 +193,11 @@ export function getSlotCellInfo(
 
   // 2. Direct active booking
   const activeBookings = bookings.filter(
-    (b) => b.date === date && b.status !== 'CANCELLED' && b.status !== 'COMPLETED'
+    (b) =>
+      b.date === date &&
+      b.status !== 'CANCELLED' &&
+      b.status !== 'COMPLETED' &&
+      b.status !== 'NO_SHOW'
   );
 
   const directBooking = activeBookings.find(

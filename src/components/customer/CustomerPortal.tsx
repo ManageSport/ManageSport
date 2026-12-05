@@ -1,13 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
   CalendarDays,
   Check,
   Clock,
+  Eye,
   Flame,
   Lightbulb,
   Link2,
+  Lock,
+  LogIn,
   MapPin,
   Repeat,
   Tag,
@@ -42,8 +45,19 @@ const WEEKDAYS = [
   { value: 0, label: 'CN' },
 ];
 
-export const CustomerPortal: React.FC = () => {
+interface CustomerPortalProps {
+  onOpenAuthModal: (reason?: string) => void;
+}
+
+export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal }) => {
   const {
+    role,
+    activeTab,
+    setActiveTab,
+    customerProfile,
+    pendingGuestSelection,
+    setPendingGuestSelection,
+    systemPolicy,
     facilities,
     courts,
     bookings,
@@ -55,9 +69,9 @@ export const CustomerPortal: React.FC = () => {
     pushToast,
   } = useSportHub();
 
+  const isGuest = role === 'GUEST';
   const next7Days = useMemo(() => getNext7Days(), []);
-  const [activeTab, setActiveTab] = useState<'BOOK' | 'MY_BOOKINGS'>('BOOK');
-  const [facilityId, setFacilityId] = useState(facilities[0].id);
+  const [facilityId, setFacilityId] = useState(facilities[0]?.id ?? 'fac-1');
   const [sport, setSport] = useState<SportType>('FOOTBALL');
   const [selectedDate, setSelectedDate] = useState(next7Days[0].iso);
   const [selection, setSelection] = useState<CustomerSelection | null>(null);
@@ -74,12 +88,62 @@ export const CustomerPortal: React.FC = () => {
   const [promoInput, setPromoInput] = useState('');
   const [appliedPromo, setAppliedPromo] = useState<PromoCode | null>(null);
   const [promoError, setPromoError] = useState<string | null>(null);
-  const [depositPercent, setDepositPercent] = useState<30 | 50>(30);
-  const [customerName, setCustomerName] = useState('Nguyễn Minh Quân');
-  const [customerPhone, setCustomerPhone] = useState('0912 345 678');
+  const depositOptions =
+    systemPolicy.depositOptions.length > 0 ? systemPolicy.depositOptions : [30, 50];
+  const [depositPercent, setDepositPercent] = useState<number>(depositOptions[0] ?? 30);
+  const [customerName, setCustomerName] = useState(customerProfile.name);
+  const [customerPhone, setCustomerPhone] = useState(customerProfile.phone);
 
   // Active Hold modal
   const [activeHoldBookings, setActiveHoldBookings] = useState<Booking[] | null>(null);
+
+  // Keep contact inputs synced with authenticated customer profile
+  useEffect(() => {
+    setCustomerName(customerProfile.name);
+    setCustomerPhone(customerProfile.phone);
+  }, [customerProfile.name, customerProfile.phone]);
+
+  // Keep depositPercent valid if systemPolicy changes
+  useEffect(() => {
+    if (!depositOptions.includes(depositPercent)) {
+      setDepositPercent(depositOptions[0] ?? 30);
+    }
+  }, [depositOptions, depositPercent]);
+
+  // Restore guest's pending selection automatically after signing in as CUSTOMER
+  useEffect(() => {
+    if (role === 'CUSTOMER' && pendingGuestSelection) {
+      setFacilityId(pendingGuestSelection.facilityId);
+      setSport(pendingGuestSelection.sport);
+      setSelectedDate(pendingGuestSelection.date);
+      setSelection({
+        courtId: pendingGuestSelection.courtId,
+        startSlot: pendingGuestSelection.startSlot,
+        slotCount: pendingGuestSelection.slotCount,
+      });
+      setIsRecurring(pendingGuestSelection.isRecurring);
+      const matchedDay = next7Days.find((d) => d.iso === pendingGuestSelection.date);
+      if (matchedDay) {
+        setRecurringWeekdays([matchedDay.weekdayIndex]);
+      }
+      setPendingGuestSelection(null);
+    }
+  }, [role, pendingGuestSelection, next7Days, setPendingGuestSelection]);
+
+  // Filter promo codes to global (!facilityId) or matching current facilityId
+  const availablePromoCodes = useMemo(
+    () => promoCodes.filter((p) => !p.facilityId || p.facilityId === facilityId),
+    [promoCodes, facilityId]
+  );
+
+  // Clear applied promo if facility changes and promo is bound to another facility
+  useEffect(() => {
+    if (appliedPromo?.facilityId && appliedPromo.facilityId !== facilityId) {
+      setAppliedPromo(null);
+      setPromoInput('');
+      setPromoError(null);
+    }
+  }, [facilityId, appliedPromo]);
 
   const filteredCourts = useMemo(
     () => courts.filter((c) => c.facilityId === facilityId && c.sport === sport),
@@ -240,10 +304,15 @@ export const CustomerPortal: React.FC = () => {
       setPromoError(null);
       return;
     }
-    const found = promoCodes.find((p) => p.code === code);
+    const found = availablePromoCodes.find((p) => p.code === code);
     if (!found) {
       setAppliedPromo(null);
-      setPromoError('Mã giảm giá không hợp lệ. Thử: CHAOBANMOI hoặc SPORT50K');
+      const sampleCodes = availablePromoCodes.slice(0, 2).map((p) => p.code).join(' hoặc ');
+      setPromoError(
+        sampleCodes
+          ? `Mã giảm giá không hợp lệ tại cơ sở này. Thử: ${sampleCodes}`
+          : 'Mã giảm giá không hợp lệ hoặc không áp dụng tại cơ sở này.'
+      );
       return;
     }
     if (
@@ -265,8 +334,42 @@ export const CustomerPortal: React.FC = () => {
     });
   };
 
+  const handleToggleRecurring = (checked: boolean) => {
+    if (isGuest && checked) {
+      if (selection) {
+        setPendingGuestSelection({
+          facilityId,
+          sport,
+          date: selectedDate,
+          courtId: selection.courtId,
+          startSlot: selection.startSlot,
+          slotCount: selection.slotCount,
+          isRecurring: true,
+        });
+      }
+      onOpenAuthModal('Đăng nhập để cấu hình & đặt lịch định kỳ hàng tuần');
+      return;
+    }
+    setIsRecurring(checked);
+  };
+
   const handleStartHold = () => {
     if (!selection || !selectedCourt) return;
+
+    if (isGuest) {
+      setPendingGuestSelection({
+        facilityId,
+        sport,
+        date: selectedDate,
+        courtId: selection.courtId,
+        startSlot: selection.startSlot,
+        slotCount: selection.slotCount,
+        isRecurring,
+      });
+      onOpenAuthModal('Đăng nhập để giữ chỗ & thanh toán cọc khung giờ bạn vừa chọn');
+      return;
+    }
+
     const datesToBook = isRecurring
       ? recurringAnalysis.availableDates
       : [selectedDate];
@@ -340,19 +443,21 @@ export const CustomerPortal: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-extrabold tracking-tight text-slate-900 sm:text-2xl">
-            Cổng Đặt Lịch Khách Hàng
+            {isGuest ? 'Khám phá Lịch Trống & Bảng Giá' : 'Cổng Đặt Lịch Khách Hàng'}
           </h1>
           <p className="text-xs text-slate-500 sm:text-sm">
-            Chọn cơ sở, bộ môn và chạm trực tiếp vào khung giờ trống để đặt sân tức thì
+            {isGuest
+              ? 'Xem lịch trống 7 ngày và chạm vào khung giờ để ước tính chi phí — đăng nhập khi sẵn sàng giữ chỗ'
+              : 'Chọn cơ sở, bộ môn và chạm trực tiếp vào khung giờ trống để đặt sân tức thì'}
           </p>
         </div>
 
         <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white p-1 shadow-xs">
           <button
             type="button"
-            onClick={() => setActiveTab('BOOK')}
+            onClick={() => setActiveTab('EXPLORE_BOOK')}
             className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition sm:text-sm ${
-              activeTab === 'BOOK'
+              activeTab === 'EXPLORE_BOOK'
                 ? 'bg-emerald-600 text-white shadow-xs'
                 : 'text-slate-600 hover:bg-slate-50'
             }`}
@@ -360,34 +465,77 @@ export const CustomerPortal: React.FC = () => {
             <Calendar className="h-4 w-4" />
             Lưới lịch trống
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('MY_BOOKINGS')}
-            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition sm:text-sm ${
-              activeTab === 'MY_BOOKINGS'
-                ? 'bg-blue-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-50'
-            }`}
-          >
-            <Ticket className="h-4 w-4" />
-            Đơn của tôi
-            {myBookingsCount > 0 && (
-              <span
-                className={`tabular-nums rounded-full px-1.5 py-0.5 text-[11px] font-extrabold ${
-                  activeTab === 'MY_BOOKINGS'
-                    ? 'bg-white/20 text-white'
-                    : 'bg-blue-100 text-blue-700'
-                }`}
-              >
-                {myBookingsCount}
-              </span>
-            )}
-          </button>
+          {isGuest ? (
+            <button
+              type="button"
+              title="Đăng nhập để xem & quản lý đơn của bạn"
+              onClick={() =>
+                onOpenAuthModal('Đăng nhập để xem & quản lý đơn đặt sân của bạn')
+              }
+              className="inline-flex items-center gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-500 transition hover:border-emerald-300 hover:bg-emerald-50 hover:text-emerald-700 sm:text-sm"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              Đơn của tôi
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setActiveTab('MY_BOOKINGS')}
+              className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition sm:text-sm ${
+                activeTab === 'MY_BOOKINGS'
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              <Ticket className="h-4 w-4" />
+              Đơn của tôi
+              {myBookingsCount > 0 && (
+                <span
+                  className={`tabular-nums rounded-full px-1.5 py-0.5 text-[11px] font-extrabold ${
+                    activeTab === 'MY_BOOKINGS'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-blue-100 text-blue-700'
+                  }`}
+                >
+                  {myBookingsCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
+      {/* Guest Info Banner */}
+      {isGuest && activeTab === 'EXPLORE_BOOK' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-600/10 text-emerald-700">
+              <Eye className="h-4 w-4" />
+            </div>
+            <div>
+              <p className="font-bold">Bạn đang xem với vai trò Khách chưa đăng nhập (Guest)</p>
+              <p className="text-emerald-800">
+                Thoải mái chọn khung giờ để xem giá động tham khảo. Khi nhấn{' '}
+                <strong>Giữ chỗ & Thanh toán</strong>, lựa chọn của bạn sẽ được giữ nguyên sau khi
+                đăng nhập.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onOpenAuthModal('Đăng nhập tài khoản khách hàng để giữ chỗ và thanh toán cọc')
+            }
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white shadow-xs transition hover:bg-emerald-700"
+          >
+            <LogIn className="h-3.5 w-3.5" />
+            Đăng nhập ngay
+          </button>
+        </div>
+      )}
+
       {activeTab === 'MY_BOOKINGS' ? (
-        <MyBookingsView />
+        <MyBookingsView onOpenAuthModal={onOpenAuthModal} />
       ) : (
         <>
           {/* Filter Bar: Facility + Sport + Quick 7-day picker */}
@@ -585,11 +733,17 @@ export const CustomerPortal: React.FC = () => {
                         <span className="inline-flex items-center gap-2 text-xs font-bold text-slate-800">
                           <Repeat className="h-4 w-4 text-blue-600" />
                           Đặt lịch định kỳ hàng tuần
+                          {isGuest && (
+                            <span className="inline-flex items-center gap-0.5 rounded-md bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                              <Lock className="h-2.5 w-2.5" />
+                              Cần đăng nhập
+                            </span>
+                          )}
                         </span>
                         <input
                           type="checkbox"
                           checked={isRecurring}
-                          onChange={(e) => setIsRecurring(e.target.checked)}
+                          onChange={(e) => handleToggleRecurring(e.target.checked)}
                           className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                         />
                       </label>
@@ -768,11 +922,12 @@ export const CustomerPortal: React.FC = () => {
                           </button>
                         </div>
                         <div className="mt-1.5 flex flex-wrap gap-1">
-                          {promoCodes.map((p) => (
+                          {availablePromoCodes.map((p) => (
                             <button
                               key={p.code}
                               type="button"
                               onClick={() => handleApplyPromo(p.code)}
+                              title={p.description}
                               className={`rounded-md border px-2 py-0.5 text-[10px] font-bold transition ${
                                 appliedPromo?.code === p.code
                                   ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
@@ -780,6 +935,11 @@ export const CustomerPortal: React.FC = () => {
                               }`}
                             >
                               {p.code}
+                              {p.facilityId && (
+                                <span className="ml-1 text-[9px] font-semibold text-blue-600">
+                                  • CS
+                                </span>
+                              )}
                             </button>
                           ))}
                         </div>
@@ -820,7 +980,7 @@ export const CustomerPortal: React.FC = () => {
                     <div className="space-y-1.5 text-xs">
                       <p className="font-bold text-slate-700">Mức cọc giữ sân:</p>
                       <div className="grid grid-cols-2 gap-2">
-                        {([30, 50] as const).map((pct) => (
+                        {depositOptions.map((pct) => (
                           <button
                             key={pct}
                             type="button"
@@ -838,23 +998,25 @@ export const CustomerPortal: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Customer Contact */}
-                    <div className="grid grid-cols-2 gap-2 text-xs">
-                      <input
-                        type="text"
-                        value={customerName}
-                        onChange={(e) => setCustomerName(e.target.value)}
-                        placeholder="Tên người đặt"
-                        className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-medium text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-                      />
-                      <input
-                        type="text"
-                        value={customerPhone}
-                        onChange={(e) => setCustomerPhone(e.target.value)}
-                        placeholder="Số điện thoại"
-                        className="tabular-nums rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-medium text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-                      />
-                    </div>
+                    {/* Customer Contact (only editable when logged in as CUSTOMER) */}
+                    {!isGuest && (
+                      <div className="grid grid-cols-2 gap-2 text-xs">
+                        <input
+                          type="text"
+                          value={customerName}
+                          onChange={(e) => setCustomerName(e.target.value)}
+                          placeholder="Tên người đặt"
+                          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-medium text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                        />
+                        <input
+                          type="text"
+                          value={customerPhone}
+                          onChange={(e) => setCustomerPhone(e.target.value)}
+                          placeholder="Số điện thoại"
+                          className="tabular-nums rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 font-medium text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                        />
+                      </div>
+                    )}
 
                     {/* Submit CTA */}
                     <button
@@ -863,8 +1025,17 @@ export const CustomerPortal: React.FC = () => {
                       onClick={handleStartHold}
                       className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-extrabold text-white shadow-md shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
                     >
-                      <Clock className="h-4 w-4" />
-                      Giữ chỗ 10p • Cọc {formatVND(depositAmount)}
+                      {isGuest ? (
+                        <>
+                          <Lock className="h-4 w-4" />
+                          Giữ chỗ & Thanh toán • Cọc {formatVND(depositAmount)}
+                        </>
+                      ) : (
+                        <>
+                          <Clock className="h-4 w-4" />
+                          Giữ chỗ {systemPolicy.holdMinutes}p • Cọc {formatVND(depositAmount)}
+                        </>
+                      )}
                     </button>
                   </div>
                 )}

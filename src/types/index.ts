@@ -1,4 +1,11 @@
-export type UserRole = 'CUSTOMER' | 'STAFF' | 'MANAGER';
+export type UserRole =
+  | 'GUEST'
+  | 'CUSTOMER'
+  | 'STAFF'
+  | 'BRANCH_MANAGER'
+  | 'SUPER_ADMIN';
+
+export type StaffRole = 'STAFF' | 'BRANCH_MANAGER' | 'SUPER_ADMIN';
 
 export type SportType = 'FOOTBALL' | 'BADMINTON' | 'PICKLEBALL' | 'TENNIS';
 
@@ -15,7 +22,8 @@ export type BookingStatus =
   | 'CONFIRMED'
   | 'CHECKED_IN'
   | 'COMPLETED'
-  | 'CANCELLED';
+  | 'CANCELLED'
+  | 'NO_SHOW';
 
 export type RefundStatus =
   | 'NONE'
@@ -75,6 +83,7 @@ export interface PromoCode {
   type: 'PERCENT' | 'FIXED';
   value: number;
   minAmount?: number;
+  facilityId?: string; // undefined = toàn hệ thống
 }
 
 export interface Booking {
@@ -128,7 +137,37 @@ export interface ActivityLog {
   actor: string;
   action: string;
   detail: string;
-  category: 'BOOKING' | 'POS' | 'STAFF' | 'MANAGER' | 'REFUND';
+  category: 'BOOKING' | 'POS' | 'STAFF' | 'MANAGER' | 'REFUND' | 'SYSTEM';
+  facilityId?: string; // undefined = toàn hệ thống
+}
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  role: StaffRole;
+  facilityId?: string;
+  shiftLabel?: string;
+  active: boolean;
+}
+
+export interface PendingGuestSelection {
+  facilityId: string;
+  sport: SportType;
+  date: string;
+  courtId: string;
+  startSlot: number;
+  slotCount: number;
+  isRecurring: boolean;
+}
+
+export interface SystemPolicy {
+  depositOptions: number[];
+  freeRefundHours: number;
+  rescheduleMinHours: number;
+  maxReschedules: number;
+  holdMinutes: number;
 }
 
 export interface SlotCellInfo {
