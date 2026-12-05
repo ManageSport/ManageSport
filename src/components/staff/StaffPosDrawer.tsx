@@ -1,0 +1,374 @@
+import React, { useState } from 'react';
+import {
+  ArrowRightLeft,
+  CheckCircle2,
+  Clock,
+  Coffee,
+  Minus,
+  Package,
+  Plus,
+  Radio,
+  ReceiptText,
+  ShoppingBag,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { useSportHub } from '../../context/SportHubContext';
+import type { Booking } from '../../types';
+import {
+  formatDuration,
+  formatSlotRange,
+  formatVND,
+  getBookingPosTotal,
+} from '../../utils/timeAndPrice';
+import { InvoiceModal } from './InvoiceModal';
+
+interface StaffPosDrawerProps {
+  booking: Booking | null;
+  onClose: () => void;
+}
+
+export const StaffPosDrawer: React.FC<StaffPosDrawerProps> = ({ booking, onClose }) => {
+  const {
+    courts,
+    facilities,
+    posProducts,
+    checkInBooking,
+    moveBookingCourt,
+    extendBooking,
+    addPosItem,
+    removePosItem,
+    checkoutBooking,
+    pushToast,
+  } = useSportHub();
+
+  const [posCategory, setPosCategory] = useState<'ALL' | 'DRINK' | 'RENTAL' | 'EQUIPMENT'>('ALL');
+  const [showMoveSelect, setShowMoveSelect] = useState(false);
+  const [showInvoice, setShowInvoice] = useState(false);
+
+  if (!booking) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center">
+        <ShoppingBag className="h-10 w-10 text-slate-300" />
+        <p className="mt-3 text-sm font-bold text-slate-700">
+          Chưa chọn đơn điều phối / POS
+        </p>
+        <p className="mt-1 text-xs leading-relaxed text-slate-500">
+          Bấm vào một khung giờ đã đặt hoặc đang chơi (Live) trên lưới để Check-in, đổi sân, gia hạn
+          giờ, gọi nước/thuê đồ POS và xuất hóa đơn Check-out.
+        </p>
+      </div>
+    );
+  }
+
+  const court = courts.find((c) => c.id === booking.courtId);
+  const facility = facilities.find((f) => f.id === booking.facilityId);
+  const compatibleCourts = courts.filter(
+    (c) =>
+      court &&
+      c.facilityId === court.facilityId &&
+      c.sport === court.sport &&
+      c.id !== court.id
+  );
+
+  const posTotal = getBookingPosTotal(booking);
+  const grandTotal = booking.totalCourtAmount + posTotal;
+  const amountDue = Math.max(0, grandTotal - booking.depositPaid);
+
+  const filteredProducts =
+    posCategory === 'ALL'
+      ? posProducts
+      : posProducts.filter((p) => p.category === posCategory);
+
+  const handleExtend = (extraSlots: number) => {
+    const res = extendBooking(booking.id, extraSlots);
+    if (!res.ok) {
+      pushToast({
+        type: 'error',
+        title: 'Không thể gia hạn',
+        description: res.error,
+      });
+    }
+  };
+
+  const handleMove = (targetCourtId: string) => {
+    const res = moveBookingCourt(booking.id, targetCourtId);
+    if (!res.ok) {
+      pushToast({
+        type: 'error',
+        title: 'Không thể đổi sân',
+        description: res.error,
+      });
+    } else {
+      setShowMoveSelect(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col rounded-2xl border border-slate-200 bg-white shadow-sm">
+      {/* Drawer Header */}
+      <div className="flex items-start justify-between border-b border-slate-200 bg-slate-50/80 p-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <span className="tabular-nums rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-extrabold text-white">
+              {booking.code}
+            </span>
+            {booking.status === 'CHECKED_IN' ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-700">
+                <Radio className="h-3 w-3 animate-pulse" />
+                Đang chơi (Live)
+              </span>
+            ) : booking.status === 'CONFIRMED' ? (
+              <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-bold text-blue-700">
+                Đã đặt
+              </span>
+            ) : (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
+                Giữ chỗ 10p
+              </span>
+            )}
+          </div>
+          <h3 className="mt-1.5 text-base font-extrabold text-slate-900">
+            {court?.name} — {booking.customerName}
+          </h3>
+          <p className="tabular-nums text-xs font-medium text-slate-500">
+            {formatSlotRange(booking.startSlot, booking.slotCount)} (
+            {formatDuration(booking.slotCount)}) • {booking.customerPhone}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Quick Onsite Actions */}
+      <div className="space-y-2.5 border-b border-slate-200 p-4">
+        <div className="flex flex-wrap gap-2">
+          {booking.status === 'CONFIRMED' && (
+            <button
+              type="button"
+              onClick={() => checkInBooking(booking.id)}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-700"
+            >
+              <CheckCircle2 className="h-4 w-4" />
+              Check-in vào sân
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowMoveSelect((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+          >
+            <ArrowRightLeft className="h-3.5 w-3.5 text-blue-600" />
+            Đổi sân
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExtend(1)}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+          >
+            <Clock className="h-3.5 w-3.5 text-emerald-600" />
+            +30p
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExtend(2)}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+          >
+            <Clock className="h-3.5 w-3.5 text-emerald-600" />
+            +60p
+          </button>
+        </div>
+
+        {showMoveSelect && (
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3 text-xs">
+            <p className="mb-2 font-bold text-blue-900">Chọn sân chuyển đến (cùng bộ môn):</p>
+            <div className="flex flex-wrap gap-1.5">
+              {compatibleCourts.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => handleMove(c.id)}
+                  className="rounded-lg border border-blue-200 bg-white px-2.5 py-1.5 font-semibold text-blue-800 hover:bg-blue-600 hover:text-white"
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* POS Quick Service Picker */}
+      <div className="space-y-3 border-b border-slate-200 p-4">
+        <div className="flex items-center justify-between">
+          <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wide text-slate-700">
+            <Coffee className="h-4 w-4 text-emerald-600" />
+            Dịch vụ POS tại sân
+          </span>
+          <div className="flex gap-1 text-[11px]">
+            {(
+              [
+                { id: 'ALL', label: 'Tất cả' },
+                { id: 'DRINK', label: 'Nước' },
+                { id: 'RENTAL', label: 'Thuê đồ' },
+                { id: 'EQUIPMENT', label: 'Phụ kiện' },
+              ] as const
+            ).map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setPosCategory(cat.id)}
+                className={`rounded-lg px-2 py-1 font-bold transition ${
+                  posCategory === cat.id
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {cat.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid max-h-52 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
+          {filteredProducts.map((product) => (
+            <button
+              key={product.id}
+              type="button"
+              disabled={product.stock <= 0}
+              onClick={() => addPosItem(booking.id, product.id)}
+              className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3 py-2 text-left transition hover:border-emerald-400 hover:bg-emerald-50/50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <div className="min-w-0 pr-2">
+                <p className="truncate text-xs font-bold text-slate-800">{product.name}</p>
+                <p className="tabular-nums text-[11px] font-semibold text-emerald-700">
+                  {formatVND(product.price)}
+                  <span className="ml-1.5 font-normal text-slate-400">
+                    • Tồn: {product.stock}
+                  </span>
+                </p>
+              </div>
+              <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-emerald-100 text-emerald-700">
+                <Plus className="h-3.5 w-3.5" />
+              </span>
+            </button>
+          ))}
+        </div>
+
+        {/* Selected POS Items List */}
+        {booking.posItems.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3">
+            <p className="mb-2 flex items-center gap-1.5 text-[11px] font-bold uppercase text-slate-500">
+              <Package className="h-3.5 w-3.5" />
+              Đã gọi cho sân ({booking.posItems.reduce((s, i) => s + i.quantity, 0)} món)
+            </p>
+            <div className="space-y-1.5">
+              {booking.posItems.map((item) => (
+                <div
+                  key={item.productId}
+                  className="flex items-center justify-between rounded-lg bg-white px-2.5 py-1.5 text-xs shadow-2xs"
+                >
+                  <div className="min-w-0 flex-1 pr-2">
+                    <p className="truncate font-semibold text-slate-800">{item.name}</p>
+                    <p className="tabular-nums text-[11px] text-slate-500">
+                      {formatVND(item.unitPrice)} × {item.quantity} ={' '}
+                      <strong className="text-slate-800">
+                        {formatVND(item.unitPrice * item.quantity)}
+                      </strong>
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => removePosItem(booking.id, item.productId)}
+                      className="flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-rose-50 hover:text-rose-600"
+                    >
+                      <Minus className="h-3 w-3" />
+                    </button>
+                    <span className="tabular-nums w-5 text-center font-bold text-slate-900">
+                      {item.quantity}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => addPosItem(booking.id, item.productId)}
+                      className="flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-emerald-50 hover:text-emerald-700"
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Checkout Financial Summary */}
+      <div className="space-y-2.5 p-4 text-xs">
+        <div className="flex justify-between text-slate-600">
+          <span>Tiền sân ({formatDuration(booking.slotCount)}):</span>
+          <span className="tabular-nums font-bold text-slate-900">
+            {formatVND(booking.totalCourtAmount)}
+          </span>
+        </div>
+        <div className="flex justify-between text-slate-600">
+          <span>Tiền dịch vụ POS:</span>
+          <span className="tabular-nums font-bold text-slate-900">{formatVND(posTotal)}</span>
+        </div>
+        <div className="flex justify-between text-emerald-700">
+          <span>Đã đặt cọc trước:</span>
+          <span className="tabular-nums font-bold">-{formatVND(booking.depositPaid)}</span>
+        </div>
+
+        <div className="flex items-center justify-between rounded-xl bg-slate-900 px-4 py-3 text-white">
+          <span className="font-bold">Cần thu khi Check-out</span>
+          <span className="tabular-nums text-lg font-extrabold text-emerald-400">
+            {formatVND(amountDue)}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setShowInvoice(true)}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-50"
+          >
+            <ReceiptText className="h-4 w-4 text-blue-600" />
+            Xem / In hóa đơn
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              checkoutBooking(booking.id);
+              onClose();
+            }}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-700"
+          >
+            <Sparkles className="h-4 w-4" />
+            Chốt Check-out
+          </button>
+        </div>
+      </div>
+
+      {showInvoice && court && (
+        <InvoiceModal
+          booking={booking}
+          court={court}
+          facility={facility}
+          onClose={() => setShowInvoice(false)}
+          onConfirmCheckout={() => {
+            checkoutBooking(booking.id);
+            setShowInvoice(false);
+            onClose();
+          }}
+        />
+      )}
+    </div>
+  );
+};
