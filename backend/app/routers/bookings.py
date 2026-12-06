@@ -66,6 +66,7 @@ def preview_price(
         facility,
         payload.items,
         voucher_code=payload.voucher_code,
+        deposit_rate=payload.deposit_rate,
     )
     return success(
         {

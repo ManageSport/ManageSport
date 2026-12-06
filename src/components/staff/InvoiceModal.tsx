@@ -55,6 +55,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isCheckingOut, setIsCheckingOut] = useState(false);
 
+  const [fallbackIssuedAt] = useState(() => new Date().toLocaleString('vi-VN'));
+
   const loadInvoice = useCallback(async () => {
     setIsLoading(true);
     setLoadError(null);
@@ -73,8 +75,29 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   }, [booking.id, fetchBookingInvoice]);
 
   useEffect(() => {
-    void loadInvoice();
-  }, [loadInvoice]);
+    let active = true;
+    void fetchBookingInvoice(booking.id)
+      .then((data) => {
+        if (!active) return;
+        if (data) {
+          setInvoice(data);
+          setLoadError(null);
+        } else {
+          setLoadError('Không tải được hóa đơn chi tiết từ máy chủ; đang hiển thị tạm tính.');
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setLoadError('Lỗi kết nối khi tải hóa đơn từ máy chủ; đang hiển thị tạm tính.');
+        }
+      })
+      .finally(() => {
+        if (active) setIsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [booking.id, fetchBookingInvoice]);
 
   const fallbackPosTotal =
     booking.posItems.length > 0
@@ -95,7 +118,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const invoiceNo = invoice?.invoice_no ?? booking.code;
   const issuedAtLabel = invoice?.issued_at
     ? new Date(invoice.issued_at).toLocaleString('vi-VN')
-    : new Date().toLocaleString('vi-VN');
+    : fallbackIssuedAt;
 
   const handleConfirm = async () => {
     if (isCheckingOut) return;

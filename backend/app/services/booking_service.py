@@ -352,7 +352,13 @@ def create_recurring(
     hold_expires_at = None
     created: list[Booking] = []
     for on_date, items in planned:
-        price = compute_price(db, facility, items, voucher_code=payload.voucher_code)
+        price = compute_price(
+            db,
+            facility,
+            items,
+            voucher_code=payload.voucher_code,
+            deposit_rate=payload.deposit_rate,
+        )
         booking = Booking(
             booking_code=f"TMP-{uuid.uuid4().hex[:12]}",
             facility_id=facility.id,

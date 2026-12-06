@@ -109,133 +109,124 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
   const [promoError, setPromoError] = useState<string | null>(null);
 
   // Live server price preview & availability loading state
-  const [isLoadingAvailability, setIsLoadingAvailability] = useState(false);
+  const [loadedAvailKey, setLoadedAvailKey] = useState<string | null>(null);
   const [serverPricePreview, setServerPricePreview] = useState<ApiPricePreview | null>(null);
   const [isPreviewingPrice, setIsPreviewingPrice] = useState(false);
 
-  const depositOptions =
-    Array.isArray(systemPolicy?.depositOptions) && systemPolicy.depositOptions.length > 0
-      ? systemPolicy.depositOptions
-      : [30, 50];
-  const [depositPercent, setDepositPercent] = useState<number>(depositOptions[0] ?? 30);
-  const [customerName, setCustomerName] = useState(customerProfile.name);
-  const [customerPhone, setCustomerPhone] = useState(customerProfile.phone);
+  const depositOptions = useMemo(() => {
+    const opts = systemPolicy?.depositOptions;
+    return Array.isArray(opts) && opts.length > 0 ? opts : [30, 50];
+  }, [systemPolicy]);
+  const [rawDepositPercent, setDepositPercent] = useState<number>(depositOptions[0] ?? 30);
+  const depositPercent = depositOptions.includes(rawDepositPercent)
+    ? rawDepositPercent
+    : (depositOptions[0] ?? 30);
+
+  const [customerNameOverride, setCustomerNameOverride] = useState<string | null>(null);
+  const [customerPhoneOverride, setCustomerPhoneOverride] = useState<string | null>(null);
+  const customerName = customerNameOverride ?? customerProfile.name;
+  const customerPhone = customerPhoneOverride ?? customerProfile.phone;
+  const setCustomerName = (v: string) => setCustomerNameOverride(v);
+  const setCustomerPhone = (v: string) => setCustomerPhoneOverride(v);
 
   // Active Hold modal & hold creation loading state
   const [isCreatingHold, setIsCreatingHold] = useState(false);
   const [activeHoldBookings, setActiveHoldBookings] = useState<Booking[] | null>(null);
   const [activeHoldCourt, setActiveHoldCourt] = useState<Court | null>(null);
 
-  // Ensure facilityId stays synced once facilities hydrate from TiDB
-  useEffect(() => {
-    if (facilities.length === 0) return;
-    if (!facilityId || !facilities.some((f) => f.id === facilityId)) {
-      setFacilityId(facilities[0].id);
-    }
+  // Derive valid facilityId once facilities hydrate from TiDB
+  const resolvedFacilityId = useMemo(() => {
+    if (facilities.length === 0) return facilityId;
+    if (facilityId && facilities.some((f) => f.id === facilityId)) return facilityId;
+    return facilities[0].id;
   }, [facilities, facilityId]);
 
   // When switching facilities, if current sport has 0 courts at that facility, auto-pick first available sport
   const facilitySports = useMemo(() => {
-    if (!facilityId) return [] as SportType[];
+    if (!resolvedFacilityId) return [] as SportType[];
     const set = new Set<SportType>();
     for (const c of courts) {
-      if (c.facilityId === facilityId) set.add(c.sport);
+      if (c.facilityId === resolvedFacilityId) set.add(c.sport);
     }
     return Array.from(set);
-  }, [courts, facilityId]);
+  }, [courts, resolvedFacilityId]);
+
+  const effectiveSport =
+    facilitySports.length > 0 && !facilitySports.includes(sport) && !selection
+      ? facilitySports[0]
+      : sport;
 
   const handleFacilityChange = (nextFacilityId: string) => {
     setFacilityId(nextFacilityId);
     setSelection(null);
+    setValidatedVoucher(null);
+    if (appliedPromo?.facilityId && appliedPromo.facilityId !== nextFacilityId) {
+      setAppliedPromo(null);
+      setPromoInput('');
+      setPromoError(null);
+    }
     const nextFacCourts = courts.filter((c) => c.facilityId === nextFacilityId);
-    if (nextFacCourts.length > 0 && !nextFacCourts.some((c) => c.sport === sport)) {
+    if (nextFacCourts.length > 0 && !nextFacCourts.some((c) => c.sport === effectiveSport)) {
       setSport(nextFacCourts[0].sport);
     }
   };
 
-  useEffect(() => {
-    if (facilitySports.length > 0 && !facilitySports.includes(sport) && !selection) {
-      setSport(facilitySports[0]);
-    }
-    // Only auto-adjust when facilityId or available sports for that facility change
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [facilityId, facilitySports.join(',')]);
+  const currentAvailKey =
+    resolvedFacilityId && selectedDate ? getAvailabilityKey(resolvedFacilityId, selectedDate) : null;
 
   // Fetch live availability from FastAPI/TiDB whenever facilityId or selectedDate changes
   useEffect(() => {
-    if (!facilityId || !selectedDate) return;
+    if (!resolvedFacilityId || !selectedDate || !currentAvailKey) return;
     let active = true;
-    setIsLoadingAvailability(true);
-    void fetchAvailabilityForDate(facilityId, selectedDate).finally(() => {
-      if (active) setIsLoadingAvailability(false);
+    void fetchAvailabilityForDate(resolvedFacilityId, selectedDate).finally(() => {
+      if (active) setLoadedAvailKey(currentAvailKey);
     });
     return () => {
       active = false;
     };
-  }, [facilityId, selectedDate, fetchAvailabilityForDate]);
+  }, [resolvedFacilityId, selectedDate, currentAvailKey, fetchAvailabilityForDate]);
 
   const currentAvailability = useMemo(
-    () => (facilityId ? availabilityMap[getAvailabilityKey(facilityId, selectedDate)] ?? null : null),
-    [availabilityMap, facilityId, selectedDate]
+    () => (currentAvailKey ? availabilityMap[currentAvailKey] ?? null : null),
+    [availabilityMap, currentAvailKey]
   );
+
+  const isLoadingAvailability =
+    Boolean(currentAvailKey) && !currentAvailability && loadedAvailKey !== currentAvailKey;
 
   const selectedFacility = useMemo(
-    () => facilities.find((f) => f.id === facilityId) ?? null,
-    [facilities, facilityId]
+    () => facilities.find((f) => f.id === resolvedFacilityId) ?? null,
+    [facilities, resolvedFacilityId]
   );
 
-  // Keep contact inputs synced with authenticated customer profile
-  useEffect(() => {
-    setCustomerName(customerProfile.name);
-    setCustomerPhone(customerProfile.phone);
-  }, [customerProfile.name, customerProfile.phone]);
-
-  // Keep depositPercent valid if systemPolicy changes
-  useEffect(() => {
-    if (!depositOptions.includes(depositPercent)) {
-      setDepositPercent(depositOptions[0] ?? 30);
-    }
-  }, [depositOptions, depositPercent]);
-
   // Restore guest's pending selection automatically after signing in as CUSTOMER
-  useEffect(() => {
-    if (role === 'CUSTOMER' && pendingGuestSelection) {
-      setFacilityId(pendingGuestSelection.facilityId);
-      setSport(pendingGuestSelection.sport);
-      setSelectedDate(pendingGuestSelection.date);
-      setSelection({
-        courtId: pendingGuestSelection.courtId,
-        startSlot: pendingGuestSelection.startSlot,
-        slotCount: pendingGuestSelection.slotCount,
-      });
-      setIsRecurring(pendingGuestSelection.isRecurring);
-      const matchedDay = next7Days.find((d) => d.iso === pendingGuestSelection.date);
-      if (matchedDay) {
-        setRecurringWeekdays([matchedDay.weekdayIndex]);
-      }
-      setPendingGuestSelection(null);
+  if (role === 'CUSTOMER' && pendingGuestSelection) {
+    const pending = pendingGuestSelection;
+    setFacilityId(pending.facilityId);
+    setSport(pending.sport);
+    setSelectedDate(pending.date);
+    setSelection({
+      courtId: pending.courtId,
+      startSlot: pending.startSlot,
+      slotCount: pending.slotCount,
+    });
+    setIsRecurring(pending.isRecurring);
+    const matchedDay = next7Days.find((d) => d.iso === pending.date);
+    if (matchedDay) {
+      setRecurringWeekdays([matchedDay.weekdayIndex]);
     }
-  }, [role, pendingGuestSelection, next7Days, setPendingGuestSelection]);
+    setPendingGuestSelection(null);
+  }
 
   // Filter promo codes to global (!facilityId) or matching current facilityId
   const availablePromoCodes = useMemo(
-    () => promoCodes.filter((p) => !p.facilityId || p.facilityId === facilityId),
-    [promoCodes, facilityId]
+    () => promoCodes.filter((p) => !p.facilityId || p.facilityId === resolvedFacilityId),
+    [promoCodes, resolvedFacilityId]
   );
 
-  // Clear applied promo if facility changes and promo is bound to another facility
-  useEffect(() => {
-    if (appliedPromo?.facilityId && appliedPromo.facilityId !== facilityId) {
-      setAppliedPromo(null);
-      setValidatedVoucher(null);
-      setPromoInput('');
-      setPromoError(null);
-    }
-  }, [facilityId, appliedPromo]);
-
   const filteredCourts = useMemo(
-    () => courts.filter((c) => c.facilityId === facilityId && c.sport === sport),
-    [courts, facilityId, sport]
+    () => courts.filter((c) => c.facilityId === resolvedFacilityId && c.sport === effectiveSport),
+    [courts, resolvedFacilityId, effectiveSport]
   );
 
   const selectedCourt = useMemo(
@@ -243,54 +234,112 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     [selection, courts]
   );
 
-  // Build backend BookingItemInput for current selection
+  // Compute recurring date evaluation
+  const recurringAnalysis = useMemo(() => {
+    if (!isRecurring || !selection || !selectedCourt) {
+      return {
+        allDates: selection ? [selectedDate] : [],
+        availableDates: selection ? [selectedDate] : [],
+        conflictDates: [] as string[],
+      };
+    }
+
+    const allDates = generateRecurringDates(
+      selectedDate,
+      recurringWeekdays,
+      recurringWeeks
+    );
+    const availableDates: string[] = [];
+    const conflictDates: string[] = [];
+
+    for (const d of allDates) {
+      const dayAvailability = availabilityMap[getAvailabilityKey(facilityId, d)] ?? null;
+      const ok = isRangeAvailable(
+        selectedCourt,
+        d,
+        selection.startSlot,
+        selection.slotCount,
+        courts,
+        bookings,
+        maintenanceBlocks,
+        undefined,
+        dayAvailability
+      );
+      if (ok) availableDates.push(d);
+      else conflictDates.push(d);
+    }
+
+    return { allDates, availableDates, conflictDates };
+  }, [
+    isRecurring,
+    selection,
+    selectedCourt,
+    selectedDate,
+    recurringWeekdays,
+    recurringWeeks,
+    courts,
+    bookings,
+    maintenanceBlocks,
+    availabilityMap,
+    facilityId,
+  ]);
+
+  const effectiveBookableDates = useMemo(() => {
+    if (!selection) return [] as string[];
+    if (!isRecurring) return [selectedDate];
+    if (conflictMode === 'ALL_OR_NOTHING' && recurringAnalysis.conflictDates.length > 0) {
+      return [] as string[];
+    }
+    return recurringAnalysis.availableDates;
+  }, [selection, isRecurring, selectedDate, conflictMode, recurringAnalysis]);
+
+  // Build backend BookingItemInput for all bookable dates (per-date pricing across weekdays & weekends)
   const currentBookingItems = useMemo<BookingItemInput[]>(() => {
-    if (!selection || !selectedCourt) return [];
+    if (!selection || !selectedCourt || effectiveBookableDates.length === 0) return [];
     const courtNumId = Number(selectedCourt.id);
     if (!Number.isFinite(courtNumId) || courtNumId <= 0) return [];
     const openHour = selectedFacility?.openHour;
-    return [
-      {
-        court_id: courtNumId,
-        date: selectedDate,
-        start_time: slotToTime(selection.startSlot, openHour),
-        end_time: slotToTime(selection.startSlot + selection.slotCount, openHour),
-      },
-    ];
-  }, [selection, selectedCourt, selectedFacility?.openHour, selectedDate]);
+    const startTime = slotToTime(selection.startSlot, openHour);
+    const endTime = slotToTime(selection.startSlot + selection.slotCount, openHour);
+    return effectiveBookableDates.slice(0, 60).map((d) => ({
+      court_id: courtNumId,
+      date: d,
+      start_time: startTime,
+      end_time: endTime,
+    }));
+  }, [selection, selectedCourt, selectedFacility?.openHour, effectiveBookableDates]);
 
-  // Clear cached voucher validation when slot selection changes so preview recalculates cleanly
-  useEffect(() => {
-    setValidatedVoucher(null);
-  }, [selection?.courtId, selection?.startSlot, selection?.slotCount, selectedDate, facilityId]);
-
-  // Fetch server-calculated dynamic price breakdown whenever a slot range is selected (authenticated users)
+  // Fetch server-calculated dynamic price breakdown across all bookable dates (authenticated users)
   useEffect(() => {
     if (isGuest || !facilityId || currentBookingItems.length === 0) {
-      setServerPricePreview(null);
-      setIsPreviewingPrice(false);
       return;
     }
 
     let active = true;
-    setIsPreviewingPrice(true);
     void previewBookingPrice({
       facilityId,
       items: currentBookingItems,
       voucherCode: appliedPromo?.code ?? null,
       source: 'ONLINE',
-    })
-      .then((preview) => {
-        if (active) setServerPricePreview(preview);
-      })
-      .finally(() => {
-        if (active) setIsPreviewingPrice(false);
-      });
+      depositRate: depositPercent / 100,
+    }).then((preview) => {
+      if (active) {
+        setServerPricePreview(preview);
+        setIsPreviewingPrice(false);
+      }
+    });
 
     return () => {
       active = false;
     };
-  }, [isGuest, facilityId, currentBookingItems, appliedPromo?.code, previewBookingPrice]);
+  }, [
+    isGuest,
+    facilityId,
+    currentBookingItems,
+    appliedPromo?.code,
+    depositPercent,
+    previewBookingPrice,
+  ]);
 
   const myBookingsCount = useMemo(
     () =>
@@ -386,56 +435,6 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     }
   };
 
-  // Compute recurring date evaluation
-  const recurringAnalysis = useMemo(() => {
-    if (!isRecurring || !selection || !selectedCourt) {
-      return {
-        allDates: selection ? [selectedDate] : [],
-        availableDates: selection ? [selectedDate] : [],
-        conflictDates: [] as string[],
-      };
-    }
-
-    const allDates = generateRecurringDates(
-      selectedDate,
-      recurringWeekdays,
-      recurringWeeks
-    );
-    const availableDates: string[] = [];
-    const conflictDates: string[] = [];
-
-    for (const d of allDates) {
-      const dayAvailability = availabilityMap[getAvailabilityKey(facilityId, d)] ?? null;
-      const ok = isRangeAvailable(
-        selectedCourt,
-        d,
-        selection.startSlot,
-        selection.slotCount,
-        courts,
-        bookings,
-        maintenanceBlocks,
-        undefined,
-        dayAvailability
-      );
-      if (ok) availableDates.push(d);
-      else conflictDates.push(d);
-    }
-
-    return { allDates, availableDates, conflictDates };
-  }, [
-    isRecurring,
-    selection,
-    selectedCourt,
-    selectedDate,
-    recurringWeekdays,
-    recurringWeeks,
-    courts,
-    bookings,
-    maintenanceBlocks,
-    availabilityMap,
-    facilityId,
-  ]);
-
   const singleBreakdown = useMemo(() => {
     if (!selection || !selectedCourt) return null;
     return calculatePriceBreakdown(
@@ -446,32 +445,38 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     );
   }, [selection, selectedCourt, appliedPromo]);
 
-  const effectiveSingleSubtotal = serverPricePreview
-    ? serverPricePreview.court_subtotal
-    : (singleBreakdown?.subtotal ?? 0);
+  const bookableDatesCount = effectiveBookableDates.length;
 
-  const effectiveDiscountAmount = serverPricePreview
-    ? serverPricePreview.discount_amount
+  const activeServerPreview =
+    !isGuest && currentBookingItems.length > 0 && serverPricePreview && serverPricePreview.items.length === currentBookingItems.length
+      ? serverPricePreview
+      : null;
+
+  const effectiveSingleSubtotal = activeServerPreview
+    ? activeServerPreview.court_subtotal
+    : (singleBreakdown?.subtotal ?? 0) * Math.max(1, bookableDatesCount);
+
+  const effectiveDiscountAmount = activeServerPreview
+    ? activeServerPreview.discount_amount
     : validatedVoucher && appliedPromo?.code === validatedVoucher.code
       ? validatedVoucher.discount_amount
-      : (singleBreakdown?.discountAmount ?? 0);
+      : (singleBreakdown?.discountAmount ?? 0) * Math.max(1, bookableDatesCount);
 
-  const effectiveSingleFinal = serverPricePreview
-    ? serverPricePreview.grand_total
-    : validatedVoucher && appliedPromo?.code === validatedVoucher.code
-      ? validatedVoucher.final_amount
-      : (singleBreakdown?.finalAmount ?? 0);
-
-  const bookableDatesCount = isRecurring
-    ? conflictMode === 'ALL_OR_NOTHING' && recurringAnalysis.conflictDates.length > 0
+  const totalOrderAmount =
+    bookableDatesCount === 0
       ? 0
-      : recurringAnalysis.availableDates.length
-    : selection
-      ? 1
-      : 0;
+      : activeServerPreview
+        ? activeServerPreview.grand_total
+        : validatedVoucher && appliedPromo?.code === validatedVoucher.code
+          ? validatedVoucher.final_amount
+          : (singleBreakdown?.finalAmount ?? 0) * bookableDatesCount;
 
-  const totalOrderAmount = singleBreakdown ? effectiveSingleFinal * bookableDatesCount : 0;
-  const depositAmount = Math.round((totalOrderAmount * depositPercent) / 100);
+  const depositAmount =
+    bookableDatesCount === 0
+      ? 0
+      : activeServerPreview
+        ? activeServerPreview.deposit_required
+        : Math.round((totalOrderAmount * depositPercent) / 100);
 
   const handleApplyPromo = async (codeStr?: string) => {
     const code = (codeStr ?? promoInput).trim().toUpperCase();
@@ -1294,11 +1299,29 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                       )}
 
                       {isRecurring && bookableDatesCount > 1 && (
-                        <div className="flex justify-between border-t border-slate-100 pt-2 text-slate-700">
-                          <span>Nhân số buổi hợp lệ</span>
-                          <span className="tabular-nums font-bold">
-                            × {bookableDatesCount} buổi
-                          </span>
+                        <div className="space-y-1 border-t border-slate-100 pt-2 text-slate-700">
+                          <div className="flex justify-between">
+                            <span>
+                              {activeServerPreview
+                                ? 'Tổng hợp theo từng ngày (đã tính ngày thường / cuối tuần)'
+                                : 'Ước tính cho chuỗi định kỳ'}
+                            </span>
+                            <span className="tabular-nums font-bold">
+                              {bookableDatesCount} buổi
+                            </span>
+                          </div>
+                          {activeServerPreview && activeServerPreview.items.length > 1 && (
+                            <div className="max-h-24 space-y-0.5 overflow-y-auto rounded-lg bg-slate-50 px-2 py-1.5 text-[11px]">
+                              {activeServerPreview.items.map((it) => (
+                                <div key={`${it.court_id}-${it.date}-${it.start_time}`} className="flex justify-between">
+                                  <span className="tabular-nums text-slate-600">{it.date}</span>
+                                  <span className="tabular-nums font-semibold text-slate-800">
+                                    {formatVND(it.total)}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
 

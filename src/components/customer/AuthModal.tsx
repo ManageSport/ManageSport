@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
   CalendarCheck2,
@@ -65,15 +65,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   triggerReason: triggerReasonProp,
 }) => {
   const { authModalOpen, authModalMode, authModalReason, closeAuthModal } = useAuth();
+  const isOpen = isOpenProp ?? authModalOpen;
+  if (!isOpen) return null;
+  return (
+    <AuthModalContent
+      key={authModalMode}
+      initialMode={authModalMode === 'register' ? 'REGISTER' : 'LOGIN'}
+      activeReason={triggerReasonProp ?? authModalReason ?? null}
+      handleClose={onCloseProp ?? closeAuthModal}
+    />
+  );
+};
+
+const AuthModalContent: React.FC<{
+  initialMode: 'LOGIN' | 'REGISTER';
+  activeReason: string | null;
+  handleClose: () => void;
+}> = ({ initialMode, activeReason, handleClose }) => {
   const { pendingGuestSelection, courts, loginWithCredentials, registerCustomer } = useSportHub();
 
-  const isOpen = isOpenProp ?? authModalOpen;
-  const handleClose = onCloseProp ?? closeAuthModal;
-  const activeReason = triggerReasonProp ?? authModalReason;
-
-  const [mode, setMode] = useState<'LOGIN' | 'REGISTER'>(
-    authModalMode === 'register' ? 'REGISTER' : 'LOGIN'
-  );
+  const [mode, setMode] = useState<'LOGIN' | 'REGISTER'>(initialMode);
   const [identifier, setIdentifier] = useState('');
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -85,18 +96,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [autofilledLabel, setAutofilledLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    if (isOpen) {
-      setMode(authModalMode === 'register' ? 'REGISTER' : 'LOGIN');
-      setError(null);
-      setSubmitting(false);
-      setShowPassword(false);
-      setAutofilledLabel(null);
-    }
-  }, [isOpen, authModalMode]);
-
-  if (!isOpen) return null;
 
   const pendingCourt = pendingGuestSelection
     ? courts.find((c) => c.id === pendingGuestSelection.courtId)

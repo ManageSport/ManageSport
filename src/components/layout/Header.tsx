@@ -123,14 +123,6 @@ export const Header: React.FC<HeaderProps> = ({ onOpenProfileModal, onSelectTab 
     return () => clearInterval(timer);
   }, []);
 
-  useEffect(() => {
-    if (!apiError) {
-      setDismissedApiError(null);
-    } else if (dismissedApiError && dismissedApiError !== apiError) {
-      setDismissedApiError(null);
-    }
-  }, [apiError, dismissedApiError]);
-
   const handleTabClick = (tab: AppTab) => {
     if (onSelectTab) {
       onSelectTab(tab);

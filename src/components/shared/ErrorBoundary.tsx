@@ -12,9 +12,10 @@ export interface ErrorBoundaryProps {
 interface ErrorBoundaryState {
   hasError: boolean;
   error: Error | null;
+  prevResetKeys?: readonly unknown[];
 }
 
-function haveResetKeysChanged(prev: unknown[] = [], next: unknown[] = []): boolean {
+function haveResetKeysChanged(prev: readonly unknown[] = [], next: readonly unknown[] = []): boolean {
   if (prev.length !== next.length) return true;
   for (let i = 0; i < prev.length; i++) {
     if (!Object.is(prev[i], next[i])) return true;
@@ -25,25 +26,32 @@ function haveResetKeysChanged(prev: unknown[] = [], next: unknown[] = []): boole
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   constructor(props: ErrorBoundaryProps) {
     super(props);
-    this.state = { hasError: false, error: null };
+    this.state = { hasError: false, error: null, prevResetKeys: props.resetKeys };
   }
 
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return { hasError: true, error };
+  }
+
+  static getDerivedStateFromProps(
+    nextProps: ErrorBoundaryProps,
+    prevState: ErrorBoundaryState
+  ): Partial<ErrorBoundaryState> | null {
+    if (
+      prevState.hasError &&
+      nextProps.resetKeys &&
+      haveResetKeysChanged(prevState.prevResetKeys, nextProps.resetKeys)
+    ) {
+      return { hasError: false, error: null, prevResetKeys: nextProps.resetKeys };
+    }
+    if (haveResetKeysChanged(prevState.prevResetKeys, nextProps.resetKeys)) {
+      return { prevResetKeys: nextProps.resetKeys };
+    }
+    return null;
   }
 
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
     console.error('[SportHub ErrorBoundary]', error, errorInfo);
-  }
-
-  componentDidUpdate(prevProps: ErrorBoundaryProps): void {
-    if (
-      this.state.hasError &&
-      this.props.resetKeys &&
-      haveResetKeysChanged(prevProps.resetKeys, this.props.resetKeys)
-    ) {
-      this.setState({ hasError: false, error: null });
-    }
   }
 
   private handleReset = (): void => {

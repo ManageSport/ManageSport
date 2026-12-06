@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
   Award,
@@ -23,11 +23,17 @@ interface ProfileModalProps {
 }
 
 export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) => {
+  const { user } = useAuth();
+  if (!isOpen || !user) return null;
+  return <ProfileModalContent key={`${user.userId}-${user.email ?? ''}`} onClose={onClose} />;
+};
+
+const ProfileModalContent: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const { user, roleConfig, updateProfile } = useAuth();
   const { pushToast } = useSportHub();
 
-  const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
+  const [fullName, setFullName] = useState(user?.fullName || '');
+  const [email, setEmail] = useState(user?.email || '');
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -38,22 +44,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose }) =
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (isOpen && user) {
-      setFullName(user.fullName || '');
-      setEmail(user.email || '');
-      setOldPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      setShowOldPassword(false);
-      setShowNewPassword(false);
-      setError(null);
-      setSuccessMessage(null);
-      setSubmitting(false);
-    }
-  }, [isOpen, user]);
-
-  if (!isOpen || !user) return null;
+  if (!user) return null;
 
   const isChangingPassword =
     oldPassword.trim().length > 0 ||

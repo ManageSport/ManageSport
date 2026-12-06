@@ -132,7 +132,9 @@ const MainShell: React.FC = () => {
   }, [isInitializing, role, roleConfig, activeTab, setActiveTab, openAuthModal, setHashProgrammatically]);
 
   const evaluateHashRouteRef = useRef(evaluateHashRoute);
-  evaluateHashRouteRef.current = evaluateHashRoute;
+  useEffect(() => {
+    evaluateHashRouteRef.current = evaluateHashRoute;
+  }, [evaluateHashRoute]);
 
   // Run initial hash check once after session verification finishes
   useEffect(() => {
@@ -183,12 +185,7 @@ const MainShell: React.FC = () => {
     }
   }, [isInitializing, activeTab, forbiddenTab, roleConfig, setHashProgrammatically]);
 
-  // Close profile modal if user logs out to GUEST
-  useEffect(() => {
-    if (role === 'GUEST' && profileModalOpen) {
-      setProfileModalOpen(false);
-    }
-  }, [role, profileModalOpen]);
+  const effectiveProfileModalOpen = role !== 'GUEST' && profileModalOpen;
 
   // Sleek centered session-verification spinner while verifying persisted tokens
   if (isInitializing) {
@@ -253,7 +250,7 @@ const MainShell: React.FC = () => {
       </main>
       <AuthModal />
       <ProfileModal
-        isOpen={profileModalOpen}
+        isOpen={effectiveProfileModalOpen}
         onClose={() => setProfileModalOpen(false)}
       />
       <ToastContainer />

@@ -202,9 +202,10 @@ class BookingItemIn(BaseModel):
 
 class PreviewPriceRequest(BaseModel):
     facility_id: int = Field(gt=0)
-    items: list[BookingItemIn] = Field(min_length=1, max_length=20)
+    items: list[BookingItemIn] = Field(min_length=1, max_length=60)
     voucher_code: str | None = Field(default=None, max_length=40)
     source: BookingSource = "ONLINE"
+    deposit_rate: float | None = Field(default=None, ge=0, le=1)
 
 
 class BookingCreateRequest(BaseModel):
@@ -213,6 +214,7 @@ class BookingCreateRequest(BaseModel):
     voucher_code: str | None = Field(default=None, max_length=40)
     note: str | None = Field(default=None, max_length=500)
     source: BookingSource = "ONLINE"
+    deposit_rate: float | None = Field(default=None, ge=0, le=1)
     customer_id: int | None = Field(default=None, gt=0)
     initial_status: Literal["CONFIRMED", "CHECKED_IN"] | None = None
     deposit_rate: float | None = Field(default=None, ge=0, le=1)
@@ -230,6 +232,7 @@ class RecurringBookingRequest(BaseModel):
     voucher_code: str | None = Field(default=None, max_length=40)
     note: str | None = Field(default=None, max_length=500)
     source: BookingSource = "ONLINE"
+    deposit_rate: float | None = Field(default=None, ge=0, le=1)
 
     @field_validator("days_of_week")
     @classmethod

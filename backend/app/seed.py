@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from datetime import date, timedelta
 
 from sqlalchemy import select
@@ -607,18 +608,34 @@ def seed_database(db: Session, *, demo_history: bool = True, force: bool = False
     return True
 
 
+def _safe_print(message: str) -> None:
+    """Print safely on Windows consoles using non-UTF-8 codepages (e.g. cp1252/cp437)."""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe_msg = message.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe_msg)
+
+
 def seed_if_empty() -> None:
     init_db()
     db = SessionLocal()
     try:
         if seed_database(db, demo_history=os.getenv("SV_SEED_DEMO_HISTORY", "true") == "true"):
-            print("[seed] Đã tạo dữ liệu mẫu: 6 users, 2 cơ sở, 7 sân, bảng giá, POS, voucher.")
+            _safe_print("[seed] Đã tạo dữ liệu mẫu: 6 users, 2 cơ sở, 7 sân, bảng giá, POS, voucher.")
     finally:
         db.close()
 
 
 if __name__ == "__main__":
     import argparse
+
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
     parser = argparse.ArgumentParser(description="Seed dữ liệu cho Sports Venue API")
     parser.add_argument("--reset", action="store_true", help="Xóa toàn bộ bảng và seed lại")
@@ -629,10 +646,10 @@ if __name__ == "__main__":
 
     if args.reset:
         Base.metadata.drop_all(bind=engine)
-        print("[seed] Đã xóa toàn bộ bảng cũ.")
+        _safe_print("[seed] Đã xóa toàn bộ bảng cũ.")
     db = SessionLocal()
     try:
         seed_database(db, demo_history=not args.no_history, force=args.reset)
-        print("[seed] Hoàn tất.")
+        _safe_print("[seed] Hoàn tất.")
     finally:
         db.close()

@@ -423,6 +423,7 @@ export interface PreviewPricePayload {
   items: BookingItemInput[];
   voucher_code?: string | null;
   source?: ApiBookingSource;
+  deposit_rate?: number | null;
 }
 
 export interface ApiPriceSegment {
@@ -583,6 +584,7 @@ export interface CreateRecurringBookingPayload {
   voucher_code?: string | null;
   note?: string | null;
   source?: ApiBookingSource;
+  deposit_rate?: number | null;
 }
 
 export interface ApiRecurringSkippedDate {

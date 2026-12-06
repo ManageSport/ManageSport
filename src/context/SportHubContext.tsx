@@ -669,6 +669,7 @@ export interface SportHubContextValue {
     items: BookingItemInput[];
     voucherCode?: string | null;
     source?: 'ONLINE' | 'WALK_IN';
+    depositRate?: number | null;
   }) => Promise<ApiPricePreview | null>;
   validateVoucherCode: (params: {
     code: string;
@@ -1622,6 +1623,7 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       items: BookingItemInput[];
       voucherCode?: string | null;
       source?: 'ONLINE' | 'WALK_IN';
+      depositRate?: number | null;
     }): Promise<ApiPricePreview | null> => {
       const fid = parseNumericId(params.facilityId);
       if (!fid || params.items.length === 0) return null;
@@ -1631,6 +1633,7 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
           items: params.items,
           voucher_code: params.voucherCode || null,
           source: params.source ?? 'ONLINE',
+          deposit_rate: params.depositRate ?? null,
         });
       } catch (error) {
         reportApiError(error, 'Không thể tính giá chi tiết', true);
@@ -1776,6 +1779,7 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             conflict_strategy: params.conflictStrategy ?? 'SKIP_CONFLICTS',
             voucher_code: params.promo?.code ?? null,
             source: 'ONLINE',
+            deposit_rate: Math.max(0, Math.min(1, params.depositPercent / 100)),
             note: `Đặt định kỳ (${sortedDates.length} buổi)`,
           });
           createdSummaries = recurringRes.bookings;

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Clock, Flame, Lightbulb, Link2, Radio, Wrench } from 'lucide-react';
 import type { ApiAvailabilityResponse } from '../../services/sportHubApi';
 import type { Booking, Court, MaintenanceBlock } from '../../types';
@@ -71,6 +71,20 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
     slot?: number;
     label?: string;
   } | null>(null);
+
+  const [nowTimeLabel, setNowTimeLabel] = useState(() =>
+    new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
+  );
+
+  useEffect(() => {
+    if (mode !== 'STAFF') return;
+    const timer = setInterval(() => {
+      setNowTimeLabel(
+        new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })
+      );
+    }, 30000);
+    return () => clearInterval(timer);
+  }, [mode]);
 
   const slots = useMemo(() => Array.from({ length: TOTAL_SLOTS }, (_, i) => i), []);
   const isToday = date === getTodayISO();
@@ -234,10 +248,7 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
               }}
             >
               <div className="tabular-nums absolute top-1 -left-7 rounded-full bg-rose-500 px-1.5 py-0.5 text-[10px] font-bold text-white shadow">
-                {new Date().toLocaleTimeString('vi-VN', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
+                {nowTimeLabel}
               </div>
             </div>
           )}

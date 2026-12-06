@@ -56,17 +56,18 @@ export const StaffPortal: React.FC = () => {
     return facilities[0]?.id ?? '';
   });
 
-  useEffect(() => {
-    if (roleConfig.facilityScope !== 'all') return;
+  const resolvedSuperAdminFacilityId = useMemo(() => {
     if (
       adminFacilityFilter !== 'ALL' &&
       facilities.some((f) => f.id === adminFacilityFilter)
     ) {
-      setSuperAdminFacilityId(adminFacilityFilter);
-    } else if (!facilities.some((f) => f.id === superAdminFacilityId) && facilities[0]) {
-      setSuperAdminFacilityId(facilities[0].id);
+      return adminFacilityFilter;
     }
-  }, [roleConfig.facilityScope, adminFacilityFilter, facilities, superAdminFacilityId]);
+    if (facilities.some((f) => f.id === superAdminFacilityId)) {
+      return superAdminFacilityId;
+    }
+    return facilities[0]?.id ?? '';
+  }, [adminFacilityFilter, facilities, superAdminFacilityId]);
 
   const scopedFacilities = useMemo(() => {
     if (assignedFacilities.length > 0) {
@@ -83,7 +84,7 @@ export const StaffPortal: React.FC = () => {
   }, [assignedFacilities, facilities, assignedFacilityId]);
 
   const facilityId =
-    roleConfig.facilityScope === 'all' ? superAdminFacilityId : assignedFacilityId;
+    roleConfig.facilityScope === 'all' ? resolvedSuperAdminFacilityId : assignedFacilityId;
 
   const currentFacility = useMemo(
     () => facilities.find((f) => f.id === facilityId) ?? facilities[0],
@@ -97,25 +98,27 @@ export const StaffPortal: React.FC = () => {
 
   const [sportFilter, setSportFilter] = useState<'ALL' | SportType>('ALL');
   const [selectedDate, setSelectedDate] = useState(next7Days[0].iso);
-  const [isLoadingAvailability, setIsLoadingAvailability] = useState(false);
+  const [loadedAvailKey, setLoadedAvailKey] = useState<string | null>(null);
+  const currentAvailKey = facilityId && selectedDate ? getAvailabilityKey(facilityId, selectedDate) : null;
 
   // Fetch live availability from TiDB whenever facilityId or selectedDate changes
   useEffect(() => {
-    if (!facilityId || !selectedDate) return;
+    if (!facilityId || !selectedDate || !currentAvailKey) return;
     let active = true;
-    setIsLoadingAvailability(true);
     void fetchAvailabilityForDate(facilityId, selectedDate).finally(() => {
-      if (active) setIsLoadingAvailability(false);
+      if (active) setLoadedAvailKey(currentAvailKey);
     });
     return () => {
       active = false;
     };
-  }, [facilityId, selectedDate, fetchAvailabilityForDate]);
+  }, [facilityId, selectedDate, currentAvailKey, fetchAvailabilityForDate]);
 
   const currentAvailability = useMemo(
-    () => (facilityId ? availabilityMap[getAvailabilityKey(facilityId, selectedDate)] ?? null : null),
-    [availabilityMap, facilityId, selectedDate]
+    () => (currentAvailKey ? availabilityMap[currentAvailKey] ?? null : null),
+    [availabilityMap, currentAvailKey]
   );
+
+  const isLoadingAvailability = Boolean(currentAvailKey) && !currentAvailability && loadedAvailKey !== currentAvailKey;
 
   // Selected booking in POS drawer
   const [selectedBookingId, setSelectedBookingId] = useState<string | null>(() => {

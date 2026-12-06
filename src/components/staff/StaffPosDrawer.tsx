@@ -59,30 +59,35 @@ export const StaffPosDrawer: React.FC<StaffPosDrawerProps> = ({ booking, onClose
   const [showMoveSelect, setShowMoveSelect] = useState(false);
   const [showInvoice, setShowInvoice] = useState(false);
   const [checkoutProvider, setCheckoutProvider] = useState<ApiPaymentProvider>('CASH');
-  const [isLoadingDetail, setIsLoadingDetail] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [loadedBookingId, setLoadedBookingId] = useState<string | null>(null);
+  const [drawerBookingId, setDrawerBookingId] = useState<string | null>(booking?.id ?? null);
+
+  if (booking && booking.id !== drawerBookingId) {
+    setDrawerBookingId(booking.id);
+    setShowMoveSelect(false);
+    setShowInvoice(false);
+    setActionError(null);
+  }
 
   const activeBookingId = booking?.id ?? null;
 
   // Load real booking detail (including TiDB posItems with serviceItemId) whenever selected booking changes
   useEffect(() => {
-    setShowMoveSelect(false);
-    setShowInvoice(false);
-    setActionError(null);
-
     if (!activeBookingId) return;
     let cancelled = false;
-    setIsLoadingDetail(true);
     void fetchBookingDetail(activeBookingId).finally(() => {
       if (!cancelled) {
-        setIsLoadingDetail(false);
+        setLoadedBookingId(activeBookingId);
       }
     });
     return () => {
       cancelled = true;
     };
   }, [activeBookingId, fetchBookingDetail]);
+
+  const isLoadingDetail = Boolean(activeBookingId) && loadedBookingId !== activeBookingId;
 
   const facilityProducts = useMemo(() => {
     if (!booking) return [];
