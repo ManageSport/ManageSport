@@ -29,6 +29,7 @@ interface TimeSlotMatrixProps {
   bookings: Booking[];
   maintenanceBlocks: MaintenanceBlock[];
   availability?: ApiAvailabilityResponse | null;
+  isLoading?: boolean;
   // Customer selection
   selection?: CustomerSelection | null;
   onSelectSlot?: (court: Court, slot: number) => void;
@@ -49,12 +50,21 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
   bookings,
   maintenanceBlocks,
   availability,
+  isLoading = false,
   selection,
   onSelectSlot,
   selectedBookingId,
   onStaffEmptySlotClick,
   onStaffBookingClick,
 }) => {
+  const safeCourts = useMemo(() => (Array.isArray(courts) ? courts : []), [courts]);
+  const safeAllCourts = useMemo(() => (Array.isArray(allCourts) ? allCourts : []), [allCourts]);
+  const safeBookings = useMemo(() => (Array.isArray(bookings) ? bookings : []), [bookings]);
+  const safeBlocks = useMemo(
+    () => (Array.isArray(maintenanceBlocks) ? maintenanceBlocks : []),
+    [maintenanceBlocks]
+  );
+
   // Track hover on UNAVAILABLE or linked courts to highlight parent/child relationship
   const [hoveredLink, setHoveredLink] = useState<{
     courtIds: string[];
@@ -69,33 +79,67 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
 
   // Determine courts that would be locked by current customer selection
   const selectionCourt = useMemo(
-    () => (selection ? allCourts.find((c) => c.id === selection.courtId) : null),
-    [selection, allCourts]
+    () => (selection ? safeAllCourts.find((c) => c.id === selection.courtId) : null),
+    [selection, safeAllCourts]
   );
 
   const selectionLinkedIds = useMemo(() => {
     if (!selectionCourt) return [];
     const ids: string[] = [];
     if (selectionCourt.parentCourtId) ids.push(selectionCourt.parentCourtId);
-    if (selectionCourt.childCourtIds) ids.push(...selectionCourt.childCourtIds);
+    if (Array.isArray(selectionCourt.parentCourtIds)) {
+      for (const pid of selectionCourt.parentCourtIds) {
+        if (!ids.includes(pid)) ids.push(pid);
+      }
+    }
+    if (Array.isArray(selectionCourt.childCourtIds)) ids.push(...selectionCourt.childCourtIds);
     return ids;
   }, [selectionCourt]);
 
   const getLinkedCourtNames = (court: Court): string | null => {
-    if (court.childCourtIds?.length) {
+    if (Array.isArray(court.childCourtIds) && court.childCourtIds.length > 0) {
       const names = court.childCourtIds
-        .map((id) => allCourts.find((c) => c.id === id)?.name)
+        .map((id) => safeAllCourts.find((c) => c.id === id)?.name)
         .filter(Boolean);
-      return `Ghép ${names.join(' + ')}`;
+      return names.length > 0 ? `Ghép ${names.join(' + ')}` : 'Sân ghép';
     }
     if (court.parentCourtId) {
-      const parent = allCourts.find((c) => c.id === court.parentCourtId);
+      const parent = safeAllCourts.find((c) => c.id === court.parentCourtId);
       return parent ? `Thuộc ${parent.name}` : null;
     }
     return null;
   };
 
-  if (courts.length === 0) {
+  if (isLoading && safeCourts.length === 0) {
+    return (
+      <div
+        aria-busy="true"
+        className="overflow-hidden rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+      >
+        <div className="mb-3 flex items-center justify-between">
+          <div className="h-4 w-44 animate-pulse rounded-lg bg-slate-200" />
+          <div className="h-4 w-28 animate-pulse rounded-lg bg-slate-100" />
+        </div>
+        <div className="space-y-2.5">
+          {[0, 1, 2].map((row) => (
+            <div key={row} className="flex items-center gap-2">
+              <div className="h-14 w-44 shrink-0 animate-pulse rounded-xl bg-slate-100" />
+              <div className="grid flex-1 grid-cols-6 gap-1.5 sm:grid-cols-10">
+                {Array.from({ length: 10 }, (_, col) => (
+                  <div
+                    key={col}
+                    className="h-14 animate-pulse rounded-lg bg-slate-100/90"
+                  />
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  if (safeCourts.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-300 bg-white py-14 text-center">
         <p className="text-sm font-semibold text-slate-700">
@@ -107,6 +151,10 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
       </div>
     );
   }
+
+  const slotStepLabel = availability?.slot_step_minutes
+    ? `Bước nhảy ${availability.slot_step_minutes} phút`
+    : 'Bước nhảy 30 phút';
 
   return (
     <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
@@ -130,9 +178,9 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
               style={{ width: COURT_COL_WIDTH_PX }}
             >
               <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Sân tập ({courts.length})
+                Sân tập ({safeCourts.length})
               </span>
-              <span className="text-[11px] text-slate-400">Bước nhảy 30 phút</span>
+              <span className="text-[11px] text-slate-400">{slotStepLabel}</span>
             </div>
 
             <div className="relative flex flex-1">
@@ -196,9 +244,11 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
 
           {/* Court Rows */}
           <div className="divide-y divide-slate-200">
-            {courts.map((court) => {
+            {safeCourts.map((court) => {
               const linkText = getLinkedCourtNames(court);
               const isRowHighlighted = hoveredLink?.courtIds.includes(court.id) ?? false;
+              const normalRate = court.pricing?.normalRatePerHour ?? 0;
+              const peakRate = court.pricing?.peakRatePerHour ?? normalRate;
 
               return (
                 <div
@@ -213,7 +263,12 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                     onMouseEnter={() => {
                       const related: string[] = [court.id];
                       if (court.parentCourtId) related.push(court.parentCourtId);
-                      if (court.childCourtIds) related.push(...court.childCourtIds);
+                      if (Array.isArray(court.parentCourtIds)) {
+                        for (const pid of court.parentCourtIds) {
+                          if (!related.includes(pid)) related.push(pid);
+                        }
+                      }
+                      if (Array.isArray(court.childCourtIds)) related.push(...court.childCourtIds);
                       if (related.length > 1) {
                         setHoveredLink({
                           courtIds: related,
@@ -233,7 +288,7 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                       {linkText && (
                         <span className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
                           <Link2 className="h-2.5 w-2.5" />
-                          {court.childCourtIds ? 'Ghép' : 'Con'}
+                          {court.childCourtIds?.length ? 'Ghép' : 'Con'}
                         </span>
                       )}
                     </div>
@@ -241,10 +296,10 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                       {court.surfaceLabel}
                     </span>
                     <span className="tabular-nums mt-1 text-[11px] font-semibold text-emerald-700">
-                      {formatVND(court.pricing.normalRatePerHour)}/g
+                      {formatVND(normalRate)}/g
                       <span className="font-normal text-slate-400">
                         {' '}
-                        • Vàng {formatVND(court.pricing.peakRatePerHour)}
+                        • Vàng {formatVND(peakRate)}
                       </span>
                     </span>
                   </div>
@@ -256,9 +311,9 @@ export const TimeSlotMatrix: React.FC<TimeSlotMatrixProps> = ({
                         court,
                         date,
                         slot,
-                        allCourts,
-                        bookings,
-                        maintenanceBlocks,
+                        safeAllCourts,
+                        safeBookings,
+                        safeBlocks,
                         availability
                       );
 

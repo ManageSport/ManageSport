@@ -99,7 +99,7 @@ def test_create_pricing_rule_success_overlap_forbidden_and_audit(client, auth):
         headers=auth["manager2"],
     )
     assert other_branch_res.status_code == 403
-    assert other_branch_res.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert other_branch_res.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     # 5. Customer / staff cannot create pricing rules -> 403
     staff_res = client.post(
@@ -137,14 +137,14 @@ def test_patch_and_soft_delete_pricing_rule_with_audit(client, auth):
         headers=auth["manager2"],
     )
     assert patch_forbidden.status_code == 403
-    assert patch_forbidden.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert patch_forbidden.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     delete_forbidden = client.delete(
         f"/api/v1/pricing-rules/{rule_id}",
         headers=auth["manager2"],
     )
     assert delete_forbidden.status_code == 403
-    assert delete_forbidden.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert delete_forbidden.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     # PATCH by manager1 -> 200 + audit log before/after
     patch_res = client.patch(
@@ -242,7 +242,7 @@ def test_create_voucher_scoping_duplicates_and_audit(client, auth):
         headers=auth["manager1"],
     )
     assert other_fac_denied.status_code == 403
-    assert other_fac_denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert other_fac_denied.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     # 4. Super admin creates global voucher -> 201 + audit log
     global_ok = client.post(

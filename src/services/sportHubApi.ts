@@ -77,6 +77,12 @@ export interface PaginatedResult<T, P = ApiPagination> {
 // Group 1: Auth & Users Types
 // ---------------------------------------------------------------------------
 
+export interface ApiAssignedFacility {
+  facility_id: number;
+  facility_name: string;
+  role_in_facility: string;
+}
+
 export interface ApiUser {
   user_id: number;
   full_name: string;
@@ -86,12 +92,20 @@ export interface ApiUser {
   membership_tier: string;
   facility_id: number | null;
   status: string;
+  assigned_facilities?: ApiAssignedFacility[];
+  permissions?: string[];
   created_at?: string | null;
 }
 
+export interface ApiAuthUser extends ApiUser {
+  assigned_facilities: ApiAssignedFacility[];
+  permissions: string[];
+}
+
 export interface LoginPayload {
-  phone?: string;
   identifier?: string;
+  /** @deprecated Legacy alias; normalized to `identifier` before sending. */
+  phone?: string;
   password: string;
 }
 
@@ -115,23 +129,27 @@ export interface AuthTokenResponse {
   refresh_token: string;
   token_type: string;
   expires_in: number;
-  user: ApiUser;
+  user: ApiAuthUser;
 }
 
-export interface RefreshTokenResponse {
+export interface ApiRefreshResponse {
   access_token: string;
   refresh_token?: string;
   token_type: string;
   expires_in: number;
 }
 
+export type RefreshTokenResponse = ApiRefreshResponse;
+
 export interface LogoutResponse {
   logged_out: boolean;
 }
 
 export interface AuthPersistOptions {
-  /** Automatically persist received tokens into localStorage (default: true). */
+  /** Automatically persist received tokens into storage (default: true). */
   persistTokens?: boolean;
+  /** Persist in localStorage (true) or sessionStorage (false). Defaults to true. */
+  rememberMe?: boolean;
 }
 
 export interface ListUsersParams {
@@ -1049,14 +1067,25 @@ export async function login(
   payload: LoginPayload,
   options: AuthPersistOptions = {},
 ): Promise<AuthTokenResponse> {
-  const data = await apiClient.post<AuthTokenResponse>('/auth/login', payload, {
-    skipAuth: true,
-  });
+  const identifier = (payload.identifier ?? payload.phone ?? '').trim();
+  const data = await apiClient.post<AuthTokenResponse>(
+    '/auth/login',
+    {
+      identifier,
+      password: payload.password,
+    },
+    {
+      skipAuth: true,
+    },
+  );
   if (options.persistTokens !== false && data.access_token) {
-    setAuthTokens({
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-    });
+    setAuthTokens(
+      {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+      },
+      options.rememberMe ?? true,
+    );
   }
   return data;
 }
@@ -1069,10 +1098,13 @@ export async function register(
     skipAuth: true,
   });
   if (options.persistTokens !== false && data.access_token) {
-    setAuthTokens({
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-    });
+    setAuthTokens(
+      {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+      },
+      options.rememberMe ?? true,
+    );
   }
   return data;
 }
@@ -1080,18 +1112,21 @@ export async function register(
 export async function refresh(
   refreshToken?: string,
   options: AuthPersistOptions = {},
-): Promise<RefreshTokenResponse> {
+): Promise<ApiRefreshResponse> {
   const tokenToUse = refreshToken ?? getRefreshToken();
-  const data = await apiClient.post<RefreshTokenResponse>(
+  const data = await apiClient.post<ApiRefreshResponse>(
     '/auth/refresh',
     { refresh_token: tokenToUse ?? '' },
     { skipAuth: true },
   );
   if (options.persistTokens !== false && data.access_token) {
-    setAuthTokens({
-      accessToken: data.access_token,
-      ...(data.refresh_token ? { refreshToken: data.refresh_token } : {}),
-    });
+    setAuthTokens(
+      {
+        accessToken: data.access_token,
+        ...(data.refresh_token ? { refreshToken: data.refresh_token } : {}),
+      },
+      options.rememberMe,
+    );
   }
   return data;
 }
@@ -1107,12 +1142,12 @@ export async function logout(refreshToken?: string | null): Promise<LogoutRespon
   }
 }
 
-export function getMe(): Promise<ApiUser> {
-  return apiClient.get<ApiUser>('/users/me');
+export function getMe(): Promise<ApiAuthUser> {
+  return apiClient.get<ApiAuthUser>('/users/me');
 }
 
-export function updateMe(payload: UpdateMePayload): Promise<ApiUser> {
-  return apiClient.patch<ApiUser>('/users/me', payload);
+export function updateMe(payload: UpdateMePayload): Promise<ApiAuthUser> {
+  return apiClient.patch<ApiAuthUser>('/users/me', payload);
 }
 
 export async function listUsers(params?: ListUsersParams): Promise<ApiUser[]> {

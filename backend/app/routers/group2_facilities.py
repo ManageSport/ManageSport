@@ -213,7 +213,7 @@ def update_facility(
     user: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    require_facility_access(user, facility_id)
+    require_facility_access(user, facility_id, db=db)
     facility = get_facility_or_404(db, facility_id)
 
     before = _facility_payload(facility)
@@ -275,7 +275,7 @@ def create_court(
     user: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    require_facility_access(user, facility_id)
+    require_facility_access(user, facility_id, db=db)
     get_facility_or_404(db, facility_id)
 
     child_ids: list[int] = []
@@ -337,7 +337,7 @@ def update_court(
     db: Session = Depends(get_db),
 ):
     court = _get_court_or_404(db, court_id)
-    require_facility_access(user, court.facility_id)
+    require_facility_access(user, court.facility_id, db=db)
 
     before = _court_payload(db, court)
     fields_set = payload.model_fields_set
@@ -406,7 +406,7 @@ def list_court_blocks(
     db: Session = Depends(get_db),
 ):
     get_facility_or_404(db, facility_id)
-    enforce_facility_scope(user, facility_id)
+    enforce_facility_scope(user, facility_id, db=db)
 
     stmt = (
         select(CourtBlock, Court)
@@ -436,7 +436,7 @@ def create_court_block(
 ):
     with serialized_write():
         court = _get_court_or_404(db, court_id)
-        require_facility_access(user, court.facility_id)
+        require_facility_access(user, court.facility_id, db=db)
 
         block_start = _to_naive_vn(payload.start_at)
         block_end = _to_naive_vn(payload.end_at)
@@ -540,7 +540,7 @@ def delete_court_block(
             raise ApiError(404, "RESOURCE_NOT_FOUND", f"Không tìm thấy lịch khóa sân id={block_id}.")
 
         court = _get_court_or_404(db, block.court_id)
-        require_facility_access(user, court.facility_id)
+        require_facility_access(user, court.facility_id, db=db)
 
         before = _block_payload(block, court.facility_id)
         db.delete(block)

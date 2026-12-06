@@ -595,7 +595,7 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               {scopedCourts.map((c) => {
-                const sm = SPORT_META[c.sport];
+                const sm = SPORT_META[c.sport] ?? SPORT_META.FOOTBALL;
                 const fac = facilities.find((f) => f.id === c.facilityId);
                 const parentCourt = c.parentCourtId
                   ? courts.find((p) => p.id === c.parentCourtId)
@@ -751,19 +751,19 @@ export const CourtsAndPricingTab: React.FC<CourtsAndPricingTabProps> = ({
                       <span>
                         Thường:{' '}
                         <strong className="tabular-nums text-slate-900">
-                          {formatVND(c.pricing.normalRatePerHour)}
+                          {formatVND(c.pricing?.normalRatePerHour ?? 0)}
                         </strong>
                       </span>
                       <span>
                         Vàng:{' '}
                         <strong className="tabular-nums text-amber-700">
-                          {formatVND(c.pricing.peakRatePerHour)}
+                          {formatVND(c.pricing?.peakRatePerHour ?? 0)}
                         </strong>
                       </span>
                       <span>
                         Đèn:{' '}
                         <strong className="tabular-nums text-blue-700">
-                          +{formatVND(c.pricing.lightingSurchargePerHour)}
+                          +{formatVND(c.pricing?.lightingSurchargePerHour ?? 0)}
                         </strong>
                       </span>
                     </div>

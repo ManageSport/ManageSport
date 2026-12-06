@@ -8,12 +8,16 @@ import React, {
   useState,
 } from 'react';
 import {
-  clearAuthTokens,
   getFriendlyErrorMessage,
-  hasAuthTokens,
   isApiError,
-  setOnAuthLost,
+  onAuthLost,
 } from '../services/apiClient';
+import {
+  mapBackendRoleToUserRole,
+  useAuth,
+  type AssignedFacility,
+  type AuthUser,
+} from '../contexts/AuthContext';
 import {
   sportHubApi,
   type ApiAuditLog,
@@ -139,14 +143,7 @@ const SPORT_DEFAULT_SURFACE: Record<SportType, string> = {
 // Role Mapping & Normalization Helpers
 // ---------------------------------------------------------------------------
 
-export function mapBackendRoleToUserRole(backendRole?: string | null): UserRole {
-  const upper = (backendRole || '').trim().toUpperCase();
-  if (upper === 'ADMIN' || upper === 'SUPER_ADMIN') return 'SUPER_ADMIN';
-  if (upper === 'MANAGER' || upper === 'BRANCH_MANAGER') return 'BRANCH_MANAGER';
-  if (upper === 'STAFF') return 'STAFF';
-  if (upper === 'CUSTOMER') return 'CUSTOMER';
-  return 'GUEST';
-}
+export { mapBackendRoleToUserRole };
 
 function parseHourFromHHMM(hhmm: string | undefined, fallback: number): number {
   if (!hhmm) return fallback;
@@ -154,17 +151,19 @@ function parseHourFromHHMM(hhmm: string | undefined, fallback: number): number {
   return Number.isFinite(h) ? h : fallback;
 }
 
-function deriveShortName(name: string): string {
-  const cleaned = name
+function deriveShortName(name: string | undefined | null): string {
+  const safeName = (name ?? '').trim();
+  if (!safeName) return 'Cơ sở SportHub';
+  const cleaned = safeName
     .replace(/^SportHub\s*[-–—]?\s*/i, '')
     .replace(/^Cụm sân\s*/i, '')
     .trim();
-  if (!cleaned) return name;
+  if (!cleaned) return safeName;
   return cleaned.length > 26 ? `${cleaned.slice(0, 26).trim()}…` : cleaned;
 }
 
-function deriveDistrict(address: string): string {
-  const parts = address
+function deriveDistrict(address: string | undefined | null): string {
+  const parts = (address ?? '')
     .split(',')
     .map((p) => p.trim())
     .filter(Boolean);
@@ -172,20 +171,6 @@ function deriveDistrict(address: string): string {
     return parts[parts.length - 2];
   }
   return parts[0] || 'TP.HCM';
-}
-
-function normalizeUser(u: ApiUser): CurrentUserProfile {
-  return {
-    userId: u.user_id,
-    fullName: u.full_name,
-    phone: u.phone,
-    email: u.email,
-    role: mapBackendRoleToUserRole(u.role),
-    backendRole: u.role,
-    membershipTier: u.membership_tier,
-    facilityId: u.facility_id != null ? String(u.facility_id) : null,
-    status: u.status,
-  };
 }
 
 function normalizeFacility(f: ApiFacility): Facility {
@@ -259,23 +244,26 @@ function normalizeCourt(
   facilityId: number,
   facilityRules: ApiPricingRule[]
 ): Court {
-  const parentIds = c.parent_court_ids?.map(String);
-  const childIds = c.child_court_ids?.length ? c.child_court_ids.map(String) : undefined;
+  const parentIds = Array.isArray(c.parent_court_ids) ? c.parent_court_ids.map(String) : undefined;
+  const childIds =
+    Array.isArray(c.child_court_ids) && c.child_court_ids.length > 0
+      ? c.child_court_ids.map(String)
+      : undefined;
   return {
     id: String(c.court_id),
     courtId: c.court_id,
     facilityId: String(c.facility_id ?? facilityId),
-    name: c.name,
+    name: c.name ?? `Sân #${c.court_id}`,
     sport: c.sport_type,
     surfaceLabel: c.is_composite
       ? 'Sân ghép liên thông'
       : SPORT_DEFAULT_SURFACE[c.sport_type] || 'Tiêu chuẩn thi đấu',
-    isComposite: c.is_composite,
-    status: c.status,
+    isComposite: Boolean(c.is_composite),
+    status: c.status ?? 'ACTIVE',
     parentCourtId: parentIds?.[0],
     parentCourtIds: parentIds,
     childCourtIds: childIds,
-    pricing: deriveCourtPricing(c, facilityRules),
+    pricing: deriveCourtPricing(c, Array.isArray(facilityRules) ? facilityRules : []),
   };
 }
 
@@ -334,7 +322,7 @@ function normalizeCourtBlock(b: ApiCourtBlock, openHour = OPEN_HOUR): Maintenanc
     slotCount,
     startAt: b.start_at,
     endAt: b.end_at,
-    reason: b.reason.replace(/^\[Sự kiện\]\s*/i, ''),
+    reason: (b.reason || '').replace(/^\[Sự kiện\]\s*/i, '') || 'Bảo trì / khóa sân',
     type: isEvent ? 'EVENT' : 'MAINTENANCE',
   };
 }
@@ -602,12 +590,16 @@ export interface ActionResult<T = undefined> {
 }
 
 export interface SportHubContextValue {
-  // RBAC, Auth & Navigation
+  // RBAC, Auth & Navigation (Single source of truth from AuthContext)
   role: UserRole;
   roleConfig: RoleConfig;
-  currentUser: CurrentUserProfile | null;
+  currentUser: AuthUser | null;
+  isAuthenticated: boolean;
+  assignedFacilities: AssignedFacility[];
+  permissions: string[];
+  hasPermission: (perm: string) => boolean;
+  canAccessFacility: (facilityId: string) => boolean;
   demoAccounts: typeof DEMO_ACCOUNTS;
-  setRole: (role: UserRole) => Promise<void>;
   activeTab: AppTab;
   setActiveTab: (tab: AppTab) => void;
   assignedFacilityId: string;
@@ -627,18 +619,22 @@ export interface SportHubContextValue {
     sportType?: SportType
   ) => Promise<ApiAvailabilityResponse | null>;
 
-  // Auth Actions
+  // Auth Actions (delegating to AuthContext)
   customerProfile: CustomerProfile;
   pendingGuestSelection: PendingGuestSelection | null;
   setPendingGuestSelection: (selection: PendingGuestSelection | null) => void;
-  loginWithCredentials: (phone: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  loginWithCredentials: (
+    identifier: string,
+    password: string,
+    rememberMe?: boolean
+  ) => Promise<{ ok: boolean; error?: string; role?: UserRole }>;
   registerCustomer: (params: {
     fullName: string;
     phone: string;
     email?: string;
     password: string;
+    rememberMe?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
-  loginAsCustomer: (name?: string, phone?: string) => Promise<{ ok: boolean; error?: string }>;
   logoutToGuest: () => Promise<void>;
 
   // Core Data (Hydrated from FastAPI / TiDB Cloud)
@@ -799,11 +795,25 @@ const SportHubContext = createContext<SportHubContextValue | null>(null);
 // ---------------------------------------------------------------------------
 
 export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [role, setRoleState] = useState<UserRole>('GUEST');
-  const [currentUser, setCurrentUser] = useState<CurrentUserProfile | null>(null);
+  const {
+    user: currentUser,
+    role,
+    roleConfig,
+    isAuthenticated,
+    isInitializing: isAuthInitializing,
+    assignedFacilities,
+    permissions,
+    hasPermission,
+    canAccessFacility,
+    login: authLogin,
+    register: authRegister,
+    logout: authLogout,
+  } = useAuth();
+
   const [activeTab, setActiveTabState] = useState<AppTab>(ROLE_CONFIG.GUEST.defaultTab);
   const [assignedFacilityId, setAssignedFacilityIdState] = useState<string>('1');
   const [adminFacilityFilterState, setAdminFacilityFilterState] = useState<'ALL' | string>('ALL');
+  const [catalogLoaded, setCatalogLoaded] = useState<boolean>(false);
 
   const [customerProfile, setCustomerProfile] = useState<CustomerProfile>({
     name: 'Khách vãng lai',
@@ -839,7 +849,11 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const posProductsRef = useRef<PosProduct[]>([]);
   const bookingsRef = useRef<Booking[]>([]);
   const availabilityKeysRef = useRef<Set<string>>(new Set());
-  const currentUserRef = useRef<CurrentUserProfile | null>(null);
+  const inFlightAvailabilityRef = useRef<Map<string, Promise<ApiAvailabilityResponse | null>>>(
+    new Map()
+  );
+  const currentUserRef = useRef<AuthUser | null>(null);
+  const prevAuthIdentityRef = useRef<string>('GUEST');
 
   useEffect(() => {
     facilitiesRef.current = facilities;
@@ -848,9 +862,16 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     currentUserRef.current = currentUser;
   }, [facilities, posProducts, bookings, currentUser]);
 
-  const roleConfig = ROLE_CONFIG[role];
-  const isSingleFacilityRole = role === 'STAFF' || role === 'BRANCH_MANAGER';
-  const adminFacilityFilter: 'ALL' | string = isSingleFacilityRole
+  const allowedScopedFacilityIds = useMemo<string[]>(() => {
+    if (role !== 'STAFF' && role !== 'BRANCH_MANAGER') return [];
+    if (assignedFacilities.length > 0) {
+      return assignedFacilities.map((f) => f.facilityId);
+    }
+    return currentUser?.facilityId ? [currentUser.facilityId] : [];
+  }, [role, assignedFacilities, currentUser]);
+
+  const isScopedFacilityRole = role === 'STAFF' || role === 'BRANCH_MANAGER';
+  const adminFacilityFilter: 'ALL' | string = isScopedFacilityRole
     ? assignedFacilityId
     : adminFacilityFilterState;
 
@@ -908,33 +929,52 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     ): Promise<ApiAvailabilityResponse | null> => {
       const fid = parseNumericId(facilityId);
       if (!fid || !date) return null;
-      try {
-        // Fetch full facility availability (all sports) so switching sport filters is instant
-        const res = await sportHubApi.getAvailability(fid, {
-          date,
-          ...(sportType ? { sport_type: sportType } : {}),
-        });
-        const key = getAvailabilityKey(String(fid), date);
-        availabilityKeysRef.current.add(key);
-        setAvailabilityMap((prev) => {
-          // If sportType filter was passed, merge courts into existing response for that key
-          if (sportType && prev[key]) {
-            const existingCourts = prev[key].courts.filter((c) => c.sport_type !== sportType);
-            return {
-              ...prev,
-              [key]: {
-                ...res,
-                courts: [...existingCourts, ...res.courts].sort((a, b) => a.court_id - b.court_id),
-              },
-            };
-          }
-          return { ...prev, [key]: res };
-        });
-        return res;
-      } catch (error) {
-        reportApiError(error, 'Không thể tải lịch trống', true);
-        return null;
+
+      const reqKey = `${fid}:${date}:${sportType ?? 'ALL'}`;
+      const existingInFlight = inFlightAvailabilityRef.current.get(reqKey);
+      if (existingInFlight) {
+        return existingInFlight;
       }
+
+      const promise = (async (): Promise<ApiAvailabilityResponse | null> => {
+        try {
+          // Fetch full facility availability (all sports) so switching sport filters is instant
+          const res = await sportHubApi.getAvailability(fid, {
+            date,
+            ...(sportType ? { sport_type: sportType } : {}),
+          });
+          if (!res || !Array.isArray(res.courts)) {
+            return null;
+          }
+          const key = getAvailabilityKey(String(fid), date);
+          availabilityKeysRef.current.add(key);
+          setAvailabilityMap((prev) => {
+            // If sportType filter was passed, merge courts into existing response for that key
+            if (sportType && prev[key] && Array.isArray(prev[key].courts)) {
+              const existingCourts = prev[key].courts.filter((c) => c.sport_type !== sportType);
+              return {
+                ...prev,
+                [key]: {
+                  ...res,
+                  courts: [...existingCourts, ...res.courts].sort(
+                    (a, b) => a.court_id - b.court_id
+                  ),
+                },
+              };
+            }
+            return { ...prev, [key]: res };
+          });
+          return res;
+        } catch (error) {
+          reportApiError(error, 'Không thể tải lịch trống', true);
+          return null;
+        } finally {
+          inFlightAvailabilityRef.current.delete(reqKey);
+        }
+      })();
+
+      inFlightAvailabilityRef.current.set(reqKey, promise);
+      return promise;
     },
     [reportApiError]
   );
@@ -950,7 +990,10 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         }
       }
       if (keys.size === 0 && facilitiesRef.current.length > 0) {
-        keys.add(getAvailabilityKey(facilitiesRef.current[0].id, getTodayISO()));
+        const firstId = facilitiesRef.current[0]?.id;
+        if (firstId) {
+          keys.add(getAvailabilityKey(firstId, getTodayISO()));
+        }
       }
       await Promise.allSettled(
         Array.from(keys).map((key) => {
@@ -969,10 +1012,13 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     posProducts: PosProduct[];
     promoCodes: PromoCode[];
   }> => {
-    const [rawFacilities, rawVouchers] = await Promise.all([
+    const [rawFacilitiesRes, rawVouchersRes] = await Promise.all([
       sportHubApi.listFacilities(),
       sportHubApi.listVouchers().catch(() => [] as ApiVoucher[]),
     ]);
+
+    const rawFacilities = Array.isArray(rawFacilitiesRes) ? rawFacilitiesRes : [];
+    const rawVouchers = Array.isArray(rawVouchersRes) ? rawVouchersRes : [];
 
     const normalizedFacilities = rawFacilities.map(normalizeFacility);
     const allCourts: Court[] = [];
@@ -981,14 +1027,17 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
     await Promise.all(
       rawFacilities.map(async (f) => {
-        const [fCourts, fRules, fPos] = await Promise.all([
+        const [fCourtsRes, fRulesRes, fPosRes] = await Promise.all([
           sportHubApi.listCourts(f.facility_id).catch(() => [] as ApiCourt[]),
           sportHubApi.listPricingRules(f.facility_id).catch(() => [] as ApiPricingRule[]),
           sportHubApi
             .listPosProducts(f.facility_id)
-            .then((r) => r.products)
+            .then((r) => (Array.isArray(r?.products) ? r.products : []))
             .catch(() => [] as ApiPosProduct[]),
         ]);
+        const fCourts = Array.isArray(fCourtsRes) ? fCourtsRes : [];
+        const fRules = Array.isArray(fRulesRes) ? fRulesRes : [];
+        const fPos = Array.isArray(fPosRes) ? fPosRes : [];
         const rulesWithFac = fRules.map((r) => ({ ...r, facility_id: r.facility_id ?? f.facility_id }));
         allRules.push(...rulesWithFac);
         allCourts.push(...fCourts.map((c) => normalizeCourt(c, f.facility_id, rulesWithFac)));
@@ -1090,7 +1139,9 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const rawFacFilter =
         userProfile.role === 'BRANCH_MANAGER'
-          ? userProfile.facilityId
+          ? options?.facilityId && options.facilityId !== 'ALL'
+            ? options.facilityId
+            : userProfile.facilityId
           : options?.facilityId && options.facilityId !== 'ALL'
             ? options.facilityId
             : undefined;
@@ -1140,7 +1191,10 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       const activeFacilities = facilitiesRef.current;
       const defaultFacilityId =
-        userProfile.facilityId || activeFacilities[0]?.id || '1';
+        (facilityOverride && facilityOverride !== 'ALL' ? facilityOverride : undefined) ||
+        userProfile.facilityId ||
+        activeFacilities[0]?.id ||
+        '1';
 
       // 1. Users list (for Manager/Admin -> powers Staff tab + customer name lookup on bookings/logs)
       if (userProfile.role === 'BRANCH_MANAGER' || userProfile.role === 'SUPER_ADMIN') {
@@ -1223,15 +1277,10 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   // ---------------------------------------------------------------------------
-  // Mount Bootstrap & Auth-Lost Listener
+  // Mount Bootstrap, Auth-Lost Toast & Reactive Auth Sync
   // ---------------------------------------------------------------------------
 
-  const resetToGuestState = useCallback((showToast = false) => {
-    setCurrentUser(null);
-    currentUserRef.current = null;
-    setRoleState('GUEST');
-    setActiveTabState(ROLE_CONFIG.GUEST.defaultTab);
-    setPendingGuestSelection(null);
+  const clearRoleScopedState = useCallback(() => {
     setCustomerProfile({ name: 'Khách vãng lai', phone: '' });
     setBookings([]);
     setMaintenanceBlocks([]);
@@ -1240,78 +1289,111 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     setRevenueReport(null);
     setOccupancyReport(null);
     setCustomerDebts(null);
-    if (showToast) {
+  }, []);
+
+  // Subscribe to auth-lost (secondary listener; AuthContext owns setOnAuthLost)
+  useEffect(() => {
+    return onAuthLost(() => {
+      setPendingGuestSelection(null);
+      clearRoleScopedState();
       pushToast({
         type: 'warning',
         title: 'Phiên đăng nhập đã hết hạn',
         description: 'Bạn đã được chuyển về chế độ Khách vãng lai (Guest). Vui lòng đăng nhập lại.',
       });
-    }
-  }, [pushToast]);
-
-  useEffect(() => {
-    setOnAuthLost(() => {
-      resetToGuestState(true);
     });
-    return () => {
-      setOnAuthLost(null);
-    };
-  }, [resetToGuestState]);
+  }, [clearRoleScopedState, pushToast]);
 
+  // Load public catalog once on mount
   useEffect(() => {
     let cancelled = false;
 
-    const bootstrap = async () => {
+    const bootstrapCatalog = async () => {
       setIsLoading(true);
       setApiError(null);
       try {
         const catalog = await loadPublicCatalog();
         if (cancelled) return;
 
-        const firstFacId = catalog.facilities[0]?.id || '1';
-        setAssignedFacilityIdState(firstFacId);
-
-        let restoredUser: CurrentUserProfile | null = null;
-        if (hasAuthTokens()) {
-          try {
-            const me = await sportHubApi.getMe();
-            if (cancelled) return;
-            restoredUser = normalizeUser(me);
-            usersCacheRef.current.set(me.user_id, me);
-            setCurrentUser(restoredUser);
-            currentUserRef.current = restoredUser;
-            setRoleState(restoredUser.role);
-            setActiveTabState(ROLE_CONFIG[restoredUser.role].defaultTab);
-            setCustomerProfile({
-              name: restoredUser.fullName,
-              phone: restoredUser.phone,
-              email: restoredUser.email,
-              membershipTier: restoredUser.membershipTier,
-            });
-            const userFacId = restoredUser.facilityId || firstFacId;
-            setAssignedFacilityIdState(userFacId);
-            setAdminFacilityFilterState(
-              restoredUser.role === 'SUPER_ADMIN' ? 'ALL' : userFacId
-            );
-          } catch {
-            clearAuthTokens();
-            restoredUser = null;
-          }
+        const firstFacId = catalog.facilities[0]?.id || '';
+        if (firstFacId) {
+          setAssignedFacilityIdState((prev) => prev || firstFacId);
+          // Fire availability fetch without blocking catalogLoaded so the grid renders immediately
+          void fetchAvailabilityForDate(firstFacId, getTodayISO());
         }
-
-        if (restoredUser) {
-          await loadRoleScopedData(restoredUser);
-        }
-
-        // Always load today's live availability for the primary facility
-        const targetFacId = restoredUser?.facilityId || firstFacId;
-        if (targetFacId) {
-          await fetchAvailabilityForDate(targetFacId, getTodayISO());
+        if (!cancelled) {
+          setCatalogLoaded(true);
         }
       } catch (error) {
         if (!cancelled) {
           const msg = reportApiError(error, 'Không thể kết nối máy chủ SportHub');
           setApiError(msg);
+          setIsLoading(false);
+        }
+      }
+    };
+
+    void bootstrapCatalog();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadPublicCatalog, fetchAvailabilityForDate, reportApiError]);
+
+  // Sync tab, facility scope & role-scoped data whenever AuthContext identity changes
+  useEffect(() => {
+    if (isAuthInitializing || !catalogLoaded) {
+      return;
+    }
+
+    let cancelled = false;
+    const identityKey = currentUser ? `${currentUser.userId}:${role}` : 'GUEST';
+    const prevIdentity = prevAuthIdentityRef.current;
+    prevAuthIdentityRef.current = identityKey;
+
+    const syncForAuthState = async () => {
+      // Auto-sync activeTab to default tab on login/logout/role change
+      setActiveTabState(ROLE_CONFIG[role].defaultTab);
+
+      if (!currentUser || role === 'GUEST') {
+        clearRoleScopedState();
+        const firstFacId = facilitiesRef.current[0]?.id || '1';
+        setAssignedFacilityIdState(firstFacId);
+        setAdminFacilityFilterState('ALL');
+        if (prevIdentity !== 'GUEST') {
+          await refreshTrackedAvailability();
+        }
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+        return;
+      }
+
+      setCustomerProfile({
+        name: currentUser.fullName,
+        phone: currentUser.phone,
+        email: currentUser.email,
+        membershipTier: currentUser.membershipTier,
+      });
+
+      const fallbackFacId = facilitiesRef.current[0]?.id || '1';
+      const firstAssignedFacId =
+        currentUser.assignedFacilities[0]?.facilityId ||
+        currentUser.facilityId ||
+        fallbackFacId;
+      const nextFacId =
+        role === 'STAFF' || role === 'BRANCH_MANAGER'
+          ? firstAssignedFacId
+          : currentUser.facilityId || fallbackFacId;
+
+      setAssignedFacilityIdState(nextFacId);
+      setAdminFacilityFilterState(role === 'SUPER_ADMIN' ? 'ALL' : nextFacId);
+
+      try {
+        await loadRoleScopedData(currentUser, role === 'SUPER_ADMIN' ? 'ALL' : nextFacId);
+        await refreshTrackedAvailability([{ facilityId: nextFacId, date: getTodayISO() }]);
+      } catch (error) {
+        if (!cancelled) {
+          reportApiError(error, 'Không thể tải dữ liệu phiên làm việc', true);
         }
       } finally {
         if (!cancelled) {
@@ -1320,11 +1402,20 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       }
     };
 
-    void bootstrap();
+    void syncForAuthState();
     return () => {
       cancelled = true;
     };
-  }, [loadPublicCatalog, loadRoleScopedData, fetchAvailabilityForDate, reportApiError]);
+  }, [
+    isAuthInitializing,
+    catalogLoaded,
+    currentUser,
+    role,
+    clearRoleScopedState,
+    loadRoleScopedData,
+    refreshTrackedAvailability,
+    reportApiError,
+  ]);
 
   // ---------------------------------------------------------------------------
   // Refresh Helpers
@@ -1373,57 +1464,14 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   // ---------------------------------------------------------------------------
-  // Auth & Role Switcher Actions
+  // Auth Actions (Delegating to AuthContext) & Facility Scoping
   // ---------------------------------------------------------------------------
-
-  const applyAuthenticatedUser = useCallback(
-    async (apiUser: ApiUser, toastTitle?: string) => {
-      const profile = normalizeUser(apiUser);
-      usersCacheRef.current.set(apiUser.user_id, apiUser);
-      setCurrentUser(profile);
-      currentUserRef.current = profile;
-      setRoleState(profile.role);
-      setActiveTabState(ROLE_CONFIG[profile.role].defaultTab);
-      setCustomerProfile({
-        name: profile.fullName,
-        phone: profile.phone,
-        email: profile.email,
-        membershipTier: profile.membershipTier,
-      });
-
-      const fallbackFacId = facilitiesRef.current[0]?.id || '1';
-      const nextFacId = profile.facilityId || fallbackFacId;
-      setAssignedFacilityIdState(nextFacId);
-      setAdminFacilityFilterState(profile.role === 'SUPER_ADMIN' ? 'ALL' : nextFacId);
-
-      await loadRoleScopedData(profile, profile.role === 'SUPER_ADMIN' ? 'ALL' : nextFacId);
-      await refreshTrackedAvailability([{ facilityId: nextFacId, date: getTodayISO() }]);
-
-      if (toastTitle) {
-        pushToast({
-          type: 'success',
-          title: toastTitle,
-          description: `${profile.fullName} • ${ROLE_CONFIG[profile.role].label}`,
-        });
-      }
-    },
-    [loadRoleScopedData, refreshTrackedAvailability, pushToast]
-  );
 
   const logoutToGuest = useCallback(async () => {
     setIsSyncing(true);
     try {
-      if (hasAuthTokens()) {
-        try {
-          await sportHubApi.logout();
-        } catch {
-          clearAuthTokens();
-        }
-      } else {
-        clearAuthTokens();
-      }
-      resetToGuestState(false);
-      await refreshTrackedAvailability();
+      setPendingGuestSelection(null);
+      await authLogout();
       pushToast({
         type: 'info',
         title: 'Đã đăng xuất',
@@ -1432,26 +1480,36 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     } finally {
       setIsSyncing(false);
     }
-  }, [resetToGuestState, refreshTrackedAvailability, pushToast]);
+  }, [authLogout, pushToast]);
 
   const loginWithCredentials = useCallback(
-    async (phone: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+    async (
+      identifier: string,
+      password: string,
+      rememberMe = true
+    ): Promise<{ ok: boolean; error?: string; role?: UserRole }> => {
       setIsSyncing(true);
       try {
-        const res = await sportHubApi.login({
-          identifier: phone.trim(),
-          password,
-        });
-        await applyAuthenticatedUser(res.user, `Xin chào, ${res.user.full_name}!`);
-        return { ok: true };
-      } catch (error) {
-        const msg = reportApiError(error, 'Đăng nhập thất bại');
-        return { ok: false, error: msg };
+        const res = await authLogin(identifier, password, rememberMe);
+        if (res.ok && res.role) {
+          pushToast({
+            type: 'success',
+            title: 'Đăng nhập thành công!',
+            description: `Vai trò: ${ROLE_CONFIG[res.role].label}`,
+          });
+        } else if (!res.ok && res.error) {
+          pushToast({
+            type: 'error',
+            title: 'Đăng nhập thất bại',
+            description: res.error,
+          });
+        }
+        return res;
       } finally {
         setIsSyncing(false);
       }
     },
-    [applyAuthenticatedUser, reportApiError]
+    [authLogin, pushToast]
   );
 
   const registerCustomer = useCallback(
@@ -1460,59 +1518,30 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       phone: string;
       email?: string;
       password: string;
+      rememberMe?: boolean;
     }): Promise<{ ok: boolean; error?: string }> => {
       setIsSyncing(true);
       try {
-        const res = await sportHubApi.register({
-          full_name: params.fullName.trim(),
-          phone: params.phone.trim(),
-          email: params.email?.trim() || null,
-          password: params.password,
-        });
-        await applyAuthenticatedUser(res.user, `Đăng ký thành công — Xin chào ${res.user.full_name}!`);
-        return { ok: true };
-      } catch (error) {
-        const msg = reportApiError(error, 'Đăng ký tài khoản thất bại');
-        return { ok: false, error: msg };
+        const res = await authRegister(params);
+        if (res.ok) {
+          pushToast({
+            type: 'success',
+            title: 'Đăng ký thành công!',
+            description: `Chào mừng ${params.fullName.trim()} đến với SportHub.`,
+          });
+        } else if (res.error) {
+          pushToast({
+            type: 'error',
+            title: 'Đăng ký tài khoản thất bại',
+            description: res.error,
+          });
+        }
+        return res;
       } finally {
         setIsSyncing(false);
       }
     },
-    [applyAuthenticatedUser, reportApiError]
-  );
-
-  const loginAsCustomer = useCallback(
-    async (_name?: string, _phone?: string): Promise<{ ok: boolean; error?: string }> => {
-      const demo = DEMO_ACCOUNTS.CUSTOMER;
-      return loginWithCredentials(demo.phone, demo.password);
-    },
-    [loginWithCredentials]
-  );
-
-  const setRole = useCallback(
-    async (nextRole: UserRole) => {
-      if (nextRole === 'GUEST') {
-        await logoutToGuest();
-        return;
-      }
-      const cred = DEMO_ACCOUNTS[nextRole];
-      setIsSyncing(true);
-      try {
-        const res = await sportHubApi.login({
-          phone: cred.phone,
-          password: cred.password,
-        });
-        await applyAuthenticatedUser(
-          res.user,
-          `Đã chuyển vai trò: ${ROLE_CONFIG[nextRole].shortLabel}`
-        );
-      } catch (error) {
-        reportApiError(error, `Không thể đăng nhập vai trò ${ROLE_CONFIG[nextRole].shortLabel}`);
-      } finally {
-        setIsSyncing(false);
-      }
-    },
-    [logoutToGuest, applyAuthenticatedUser, reportApiError]
+    [authRegister, pushToast]
   );
 
   const setActiveTab = useCallback(
@@ -1527,18 +1556,44 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const setAssignedFacilityId = useCallback(
     (facilityId: string) => {
-      setAssignedFacilityIdState(facilityId);
       if (role === 'STAFF' || role === 'BRANCH_MANAGER') {
+        if (
+          allowedScopedFacilityIds.length > 0 &&
+          !allowedScopedFacilityIds.includes(facilityId)
+        ) {
+          return;
+        }
+        setAssignedFacilityIdState(facilityId);
         setAdminFacilityFilterState(facilityId);
+        if (currentUserRef.current) {
+          void loadRoleScopedData(currentUserRef.current, facilityId);
+        }
+        void fetchAvailabilityForDate(facilityId, getTodayISO());
+        return;
       }
+      setAssignedFacilityIdState(facilityId);
       void fetchAvailabilityForDate(facilityId, getTodayISO());
     },
-    [role, fetchAvailabilityForDate]
+    [role, allowedScopedFacilityIds, loadRoleScopedData, fetchAvailabilityForDate]
   );
 
   const setAdminFacilityFilter = useCallback(
     (filter: 'ALL' | string) => {
       if (role === 'STAFF' || role === 'BRANCH_MANAGER') {
+        // Multi-facility BRANCH_MANAGER may switch ONLY among their assignedFacilities
+        if (
+          role === 'BRANCH_MANAGER' &&
+          filter !== 'ALL' &&
+          allowedScopedFacilityIds.includes(filter)
+        ) {
+          setAssignedFacilityIdState(filter);
+          setAdminFacilityFilterState(filter);
+          if (currentUserRef.current) {
+            void loadRoleScopedData(currentUserRef.current, filter);
+          }
+          void fetchAvailabilityForDate(filter, getTodayISO());
+          return;
+        }
         setAdminFacilityFilterState(assignedFacilityId);
         return;
       }
@@ -1547,7 +1602,14 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         void loadReportsAndAudit(currentUserRef.current, { facilityId: filter });
       }
     },
-    [role, assignedFacilityId, loadReportsAndAudit]
+    [
+      role,
+      allowedScopedFacilityIds,
+      assignedFacilityId,
+      loadRoleScopedData,
+      loadReportsAndAudit,
+      fetchAvailabilityForDate,
+    ]
   );
 
   // ---------------------------------------------------------------------------
@@ -2978,8 +3040,12 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       role,
       roleConfig,
       currentUser,
+      isAuthenticated,
+      assignedFacilities,
+      permissions,
+      hasPermission,
+      canAccessFacility,
       demoAccounts: DEMO_ACCOUNTS,
-      setRole,
       activeTab,
       setActiveTab,
       assignedFacilityId,
@@ -2997,7 +3063,6 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       setPendingGuestSelection,
       loginWithCredentials,
       registerCustomer,
-      loginAsCustomer,
       logoutToGuest,
       facilities,
       courts,
@@ -3056,7 +3121,11 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       role,
       roleConfig,
       currentUser,
-      setRole,
+      isAuthenticated,
+      assignedFacilities,
+      permissions,
+      hasPermission,
+      canAccessFacility,
       activeTab,
       setActiveTab,
       assignedFacilityId,
@@ -3073,7 +3142,6 @@ export const SportHubProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       pendingGuestSelection,
       loginWithCredentials,
       registerCustomer,
-      loginAsCustomer,
       logoutToGuest,
       facilities,
       courts,

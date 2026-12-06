@@ -209,7 +209,13 @@ def test_role_and_facility_scoping_helpers():
     require_facility_access(branch_mgr, 1)
     require_facility_access(legacy_mgr, 2)
 
-    for denied_user, fid in ((branch_mgr, 2), (legacy_mgr, 1), (staff, 1), (customer, 1)):
+    for denied_user, fid in ((branch_mgr, 2), (legacy_mgr, 1)):
+        with pytest.raises(ApiError) as exc_info:
+            require_facility_access(denied_user, fid)
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.code == "FACILITY_ACCESS_DENIED"
+
+    for denied_user, fid in ((staff, 1), (customer, 1)):
         with pytest.raises(ApiError) as exc_info:
             require_facility_access(denied_user, fid)
         assert exc_info.value.status_code == 403

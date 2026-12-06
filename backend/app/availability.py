@@ -9,11 +9,12 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from .errors import ApiError
-from .models import Booking, BookingSlot, Court, CourtBlock, CourtComposition
-from .pricing import compute_price
+from .models import Booking, BookingSlot, Court, CourtBlock, CourtComposition, PricingRule
+from .pricing import _pick_rule, _round_div
 from .schemas import BookingItemIn
 from .timeutil import (
     combine,
+    day_type,
     hhmm_to_minutes,
     minutes_to_hhmm,
     now_naive,
@@ -255,6 +256,38 @@ def _status_for_slot(
     return {"status": "AVAILABLE"}
 
 
+def _compute_slot_price_from_rules(
+    court: Court,
+    rules: list[PricingRule],
+    start_min: int,
+    end_min: int,
+) -> int | None:
+    """Tính giá cho 1 slot trực tiếp trên RAM từ danh sách PricingRule đã nạp sẵn (tránh N+1 SQL)."""
+    if court.status != "ACTIVE" or end_min <= start_min:
+        return None
+
+    boundaries = {start_min, end_min}
+    for rule in rules:
+        r_start = hhmm_to_minutes(rule.start_time)
+        r_end = hhmm_to_minutes(rule.end_time)
+        if start_min < r_start < end_min:
+            boundaries.add(r_start)
+        if start_min < r_end < end_min:
+            boundaries.add(r_end)
+
+    ordered = sorted(boundaries)
+    total = 0
+    for seg_start, seg_end in zip(ordered, ordered[1:]):
+        rule = _pick_rule(rules, seg_start, seg_end)
+        if rule is None:
+            return None
+        minutes = seg_end - seg_start
+        subtotal = _round_div(rule.price_per_hour * minutes, 60)
+        lighting = _round_div(rule.lighting_fee_per_hour * minutes, 60)
+        total += subtotal + lighting
+    return total
+
+
 def build_availability(
     db: Session,
     facility,
@@ -266,42 +299,48 @@ def build_availability(
     if sport_type:
         courts = [c for c in courts if c.sport_type == sport_type.upper()]
 
+    # Batch-load all active pricing rules for this facility & day_type in 1 SQL query
+    # instead of calling compute_price() per court x slot (which caused 300+ roundtrips on TiDB Cloud).
+    all_rules = db.scalars(
+        select(PricingRule).where(
+            PricingRule.facility_id == facility.id,
+            PricingRule.day_type == day_type(on_date),
+            PricingRule.is_active.is_(True),
+        )
+    ).all()
+    rules_by_sport: dict[str, list[PricingRule]] = defaultdict(list)
+    for r in all_rules:
+        rules_by_sport[r.sport_type].append(r)
+
     open_min = hhmm_to_minutes(facility.open_time)
     close_min = hhmm_to_minutes(facility.close_time)
-    step = facility.slot_step_minutes
-    price_cache: dict[tuple[int, str, str], int | None] = {}
+    step = facility.slot_step_minutes or 30
 
     court_payload = []
     for court in courts:
+        court_rules = sorted(
+            (
+                r
+                for r in rules_by_sport.get(court.sport_type, [])
+                if r.court_id is None or r.court_id == court.id
+            ),
+            key=lambda r: (r.court_id is not None, r.priority, r.id),
+            reverse=True,
+        )
         slots = []
         for start_min in range(open_min, close_min, step):
             end_min = start_min + step
+            if end_min > close_min:
+                break
             state = _status_for_slot(
                 court, start_min, end_min, now, on_date, children, parents, booked, blocks
             )
-            cache_key = (court.id, minutes_to_hhmm(start_min), minutes_to_hhmm(end_min))
-            if cache_key not in price_cache:
-                try:
-                    preview = compute_price(
-                        db,
-                        facility,
-                        [
-                            BookingItemIn(
-                                court_id=court.id,
-                                date=on_date,
-                                start_time=minutes_to_hhmm(start_min),
-                                end_time=minutes_to_hhmm(end_min),
-                            )
-                        ],
-                    )
-                    price_cache[cache_key] = preview.court_subtotal
-                except ApiError:
-                    price_cache[cache_key] = None
+            slot_price = _compute_slot_price_from_rules(court, court_rules, start_min, end_min)
             slot = {
                 "start_time": minutes_to_hhmm(start_min),
                 "end_time": minutes_to_hhmm(end_min),
                 "status": state["status"],
-                "price": price_cache[cache_key],
+                "price": slot_price,
             }
             if state.get("reason"):
                 slot["reason"] = state["reason"]

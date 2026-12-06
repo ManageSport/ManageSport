@@ -18,12 +18,14 @@ from ..models import Booking, Payment
 from ..schemas import PaymentCreateRequest, RefundRequest
 from ..security import (
     CurrentUser,
+    SUPER_ADMIN_ROLES,
     enforce_booking_access,
-    enforce_facility_scope,
     get_current_user,
+    get_user_facility_ids,
     hash_request_payload,
     idempotency_key_header,
     require_roles,
+    verify_facility_access,
 )
 from ..serializers import booking_summary, payment_payload
 from ..services import payment_service
@@ -56,7 +58,7 @@ def create_payment(
                 headers={"Idempotency-Replayed": "true"},
             )
         booking = get_booking_or_404(db, booking_id)
-        enforce_booking_access(user, booking)
+        enforce_booking_access(user, booking, db=db)
         payment, extra = payment_service.create_payment(db, user, booking, payload, request)
         data = {
             "payment": payment_payload(payment),
@@ -87,7 +89,7 @@ def get_payment(
     payment = db.get(Payment, payment_id)
     if payment is None:
         raise ApiError(404, "RESOURCE_NOT_FOUND", f"Không tìm thấy giao dịch id={payment_id}.")
-    enforce_booking_access(user, payment.booking)
+    enforce_booking_access(user, payment.booking, db=db)
     return success(payment_payload(payment), get_trace_id(request))
 
 
@@ -114,7 +116,7 @@ def create_refund(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_facility_scope(user, booking.facility_id)
+        verify_facility_access(db, user, booking.facility_id, allow_staff=False)
         data = payment_service.create_refund(db, user, booking, payload, request)
         db.commit()
     return success(data, get_trace_id(request))
@@ -137,9 +139,13 @@ def list_payments(
 ):
     page, limit = pagination
     query = select(Payment).join(Booking, Booking.id == Payment.booking_id)
-    if user.role == "MANAGER":
-        enforce_facility_scope(user, facility_id or user.facility_id)
-        query = query.where(Booking.facility_id == (facility_id or user.facility_id))
+    if user.role not in SUPER_ADMIN_ROLES:
+        if facility_id is not None:
+            verify_facility_access(db, user, facility_id, allow_staff=False)
+            query = query.where(Booking.facility_id == facility_id)
+        else:
+            allowed_ids = get_user_facility_ids(db, user)
+            query = query.where(Booking.facility_id.in_(allowed_ids or (-1,)))
     elif facility_id:
         query = query.where(Booking.facility_id == facility_id)
     if booking_id:

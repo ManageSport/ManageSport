@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 
 from ..config import ACCESS_TOKEN_TTL_MINUTES, API_PREFIX
 from ..db import get_db
-from ..deps import get_optional_user, get_trace_id, pagination_params, require_facility_access
+from ..deps import (
+    get_current_active_user,
+    get_current_user_optional,
+    get_trace_id,
+    pagination_params,
+    verify_facility_access,
+)
 from ..errors import ApiError, paginated, success
 from ..models import User
 from ..schemas import (
@@ -24,11 +30,15 @@ from ..security import (
     SUPER_ADMIN_ROLES,
     create_token,
     decode_token,
-    get_current_user,
+    get_role_permissions,
+    get_user_assigned_facilities,
+    get_user_facility_ids,
     hash_password,
+    is_family_revoked,
     is_token_revoked,
     require_roles,
     revoke_token,
+    revoke_token_family,
     verify_password,
 )
 from ..timeutil import paginate
@@ -36,7 +46,7 @@ from ..timeutil import paginate
 router = APIRouter(prefix=f"{API_PREFIX}", tags=["Nhóm 1 · Xác thực & Tài khoản"])
 
 
-def _user_payload(user: User) -> dict:
+def _user_payload(db: Session, user: User) -> dict:
     return {
         "user_id": user.id,
         "full_name": user.full_name,
@@ -46,16 +56,18 @@ def _user_payload(user: User) -> dict:
         "membership_tier": user.membership_tier,
         "facility_id": user.facility_id,
         "status": user.status,
+        "assigned_facilities": get_user_assigned_facilities(db, user.id),
+        "permissions": get_role_permissions(user.role),
     }
 
 
-def _auth_token_payload(user: User) -> dict:
+def _auth_token_payload(db: Session, user: User) -> dict:
     return {
         "access_token": create_token(user, "access"),
         "refresh_token": create_token(user, "refresh"),
         "token_type": "Bearer",
         "expires_in": ACCESS_TOKEN_TTL_MINUTES * 60,
-        "user": _user_payload(user),
+        "user": _user_payload(db, user),
     }
 
 
@@ -82,33 +94,58 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
     db.add(user)
     db.commit()
     db.refresh(user)
-    return success(_auth_token_payload(user), get_trace_id(request))
+    return success(_auth_token_payload(db, user), get_trace_id(request))
 
 
 @router.post("/auth/login", summary="Đăng nhập — trả access/refresh token")
 def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
-    lookup = (payload.phone or payload.identifier or "").strip()
+    lookup = (payload.identifier or payload.phone or "").strip()
     user = db.scalar(select(User).where(or_(User.phone == lookup, User.email == lookup.lower())))
     if user is None or not verify_password(payload.password, user.password_hash):
-        raise ApiError(401, "INVALID_CREDENTIALS", "Số điện thoại hoặc mật khẩu không đúng.")
+        raise ApiError(401, "INVALID_CREDENTIALS", "Số điện thoại/email hoặc mật khẩu không đúng.")
     if user.status != "ACTIVE":
         raise ApiError(403, "ACCOUNT_DISABLED", "Tài khoản đã bị khóa.")
-    return success(_auth_token_payload(user), get_trace_id(request))
+    return success(_auth_token_payload(db, user), get_trace_id(request))
 
 
-@router.post("/auth/refresh", summary="Cấp mới access_token từ refresh_token")
+@router.post("/auth/refresh", summary="Cấp mới cặp access/refresh token (Token Rotation)")
 def refresh(payload: RefreshTokenRequest, request: Request, db: Session = Depends(get_db)):
     claims = decode_token(payload.refresh_token)
     if claims.get("type") != "refresh":
         raise ApiError(401, "INVALID_TOKEN", "Cần gửi refresh_token.")
+
+    token_user_id = int(claims["sub"])
+    family_id = claims.get("family_id")
+
+    if is_family_revoked(db, family_id):
+        raise ApiError(401, "TOKEN_REVOKED", "Phiên đăng nhập đã bị thu hồi, vui lòng đăng nhập lại.")
+
     if is_token_revoked(db, payload.refresh_token, claims.get("jti")):
-        raise ApiError(401, "TOKEN_REVOKED", "Refresh token đã bị thu hồi.")
-    user = db.get(User, int(claims["sub"]))
-    if user is None or user.status != "ACTIVE":
+        # Phát hiện tái sử dụng refresh token đã quay vòng -> thu hồi toàn bộ family
+        revoke_token_family(db, family_id, user_id=token_user_id)
+        db.commit()
+        raise ApiError(
+            401,
+            "TOKEN_REVOKED",
+            "Refresh token đã bị thu hồi hoặc tái sử dụng bất hợp lệ. Toàn bộ phiên đã bị khóa.",
+        )
+
+    user = db.get(User, token_user_id)
+    if user is None:
         raise ApiError(401, "UNAUTHORIZED", "Tài khoản không hợp lệ.")
+    if user.status != "ACTIVE":
+        raise ApiError(403, "ACCOUNT_DISABLED", "Tài khoản đã bị khóa.")
+
+    # Token Rotation: thu hồi refresh_token cũ, cấp cặp token mới cùng family_id
+    revoke_token(db, payload.refresh_token, claims=claims, user_id=user.id)
+    new_access_token = create_token(user, "access")
+    new_refresh_token = create_token(user, "refresh", family_id=family_id)
+    db.commit()
+
     return success(
         {
-            "access_token": create_token(user, "access"),
+            "access_token": new_access_token,
+            "refresh_token": new_refresh_token,
             "token_type": "Bearer",
             "expires_in": ACCESS_TOKEN_TTL_MINUTES * 60,
         },
@@ -120,7 +157,7 @@ def refresh(payload: RefreshTokenRequest, request: Request, db: Session = Depend
 def logout(
     payload: LogoutRequest,
     request: Request,
-    user: CurrentUser | None = Depends(get_optional_user),
+    user: CurrentUser | None = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
     if payload.refresh_token:
@@ -131,6 +168,8 @@ def logout(
         if user is not None and token_user_id != user.id:
             raise ApiError(403, "INSUFFICIENT_PERMISSION", "Refresh token không thuộc về tài khoản hiện tại.")
         revoke_token(db, payload.refresh_token, claims=claims, user_id=token_user_id)
+        if claims.get("family_id"):
+            revoke_token_family(db, claims.get("family_id"), user_id=token_user_id)
         db.commit()
     elif user is None:
         raise ApiError(401, "UNAUTHORIZED", "Cần cung cấp refresh_token hoặc Authorization header.")
@@ -138,16 +177,16 @@ def logout(
 
 
 @router.get("/users/me", summary="Hồ sơ người dùng hiện tại")
-def me(request: Request, user: CurrentUser = Depends(get_current_user), db: Session = Depends(get_db)):
+def me(request: Request, user: CurrentUser = Depends(get_current_active_user), db: Session = Depends(get_db)):
     db_user = db.get(User, user.id)
-    return success(_user_payload(db_user), get_trace_id(request))
+    return success(_user_payload(db, db_user), get_trace_id(request))
 
 
 @router.patch("/users/me", summary="Cập nhật hồ sơ hoặc đổi mật khẩu người dùng hiện tại")
 def update_me(
     payload: UserMeUpdateRequest,
     request: Request,
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUser = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     db_user = db.get(User, user.id)
@@ -178,7 +217,7 @@ def update_me(
 
     db.commit()
     db.refresh(db_user)
-    return success(_user_payload(db_user), get_trace_id(request))
+    return success(_user_payload(db, db_user), get_trace_id(request))
 
 
 @router.get("/users", summary="Danh sách nhân sự / tài khoản (theo quyền và phạm vi cơ sở)")
@@ -198,11 +237,12 @@ def list_users(
     normalized_role = role.strip().upper() if role and role.strip() else None
     if user.role not in SUPER_ADMIN_ROLES:
         if facility_id is not None:
-            require_facility_access(user, facility_id)
+            verify_facility_access(db, user, facility_id, allow_staff=False)
         if normalized_role == "CUSTOMER":
             query = query.where(User.role == "CUSTOMER")
         else:
-            query = query.where(User.facility_id == user.facility_id)
+            allowed_ids = (facility_id,) if facility_id is not None else get_user_facility_ids(db, user)
+            query = query.where(User.facility_id.in_(allowed_ids or (-1,)))
     elif facility_id is not None:
         query = query.where(User.facility_id == facility_id)
 
@@ -232,7 +272,7 @@ def list_users(
         query.order_by(User.id.asc()).offset((page - 1) * limit).limit(limit)
     ).all()
     return paginated(
-        [_user_payload(item) for item in rows],
+        [_user_payload(db, item) for item in rows],
         paginate(page, limit, total),
         get_trace_id(request),
     )

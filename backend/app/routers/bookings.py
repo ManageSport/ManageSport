@@ -32,12 +32,15 @@ from ..schemas import (
 )
 from ..security import (
     CurrentUser,
+    MANAGER_ROLES,
+    STAFF_ROLES,
     enforce_booking_access,
-    enforce_facility_scope,
     get_current_user,
+    get_user_facility_ids,
     hash_request_payload,
     idempotency_key_header,
     require_roles,
+    verify_facility_access,
 )
 from ..serializers import booking_detail, booking_summary
 from ..services import booking_service
@@ -182,9 +185,13 @@ def list_bookings(
 
     if user.role == "CUSTOMER":
         query = query.where(Booking.customer_id == user.id)
-    elif user.role in ("STAFF", "MANAGER"):
-        enforce_facility_scope(user, facility_id or user.facility_id)
-        query = query.where(Booking.facility_id == (facility_id or user.facility_id))
+    elif user.role in (STAFF_ROLES | MANAGER_ROLES):
+        if facility_id is not None:
+            verify_facility_access(db, user, facility_id, allow_staff=True)
+            query = query.where(Booking.facility_id == facility_id)
+        else:
+            allowed_ids = get_user_facility_ids(db, user)
+            query = query.where(Booking.facility_id.in_(allowed_ids or (-1,)))
     elif facility_id:
         query = query.where(Booking.facility_id == facility_id)
 
@@ -223,7 +230,7 @@ def booking_detail_endpoint(
     db: Session = Depends(get_db),
 ):
     booking = get_booking_or_404(db, booking_id)
-    enforce_booking_access(user, booking)
+    enforce_booking_access(user, booking, db=db)
     if booking_service.lazy_expire(db, booking):
         db.commit()
     return success(booking_detail(db, booking), get_trace_id(request))
@@ -240,7 +247,7 @@ def reschedule_booking(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_booking_access(user, booking)
+        enforce_booking_access(user, booking, db=db)
         booking_service.reschedule(db, user, booking, payload, request)
         data = booking_detail(db, booking)
         db.commit()
@@ -258,7 +265,7 @@ def cancel_booking(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_booking_access(user, booking)
+        enforce_booking_access(user, booking, db=db)
         data = booking_service.cancel(db, user, booking, payload, request)
         db.commit()
     return success(data, get_trace_id(request))
@@ -274,7 +281,7 @@ def check_in(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_facility_scope(user, booking.facility_id)
+        verify_facility_access(db, user, booking.facility_id, allow_staff=True)
         booking_service.check_in(db, user, booking, request)
         data = booking_summary(db, booking)
         db.commit()
@@ -292,7 +299,7 @@ def check_out(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_facility_scope(user, booking.facility_id)
+        verify_facility_access(db, user, booking.facility_id, allow_staff=True)
         booking_service.check_out(db, user, booking, payload, request)
         data = booking_detail(db, booking)
         db.commit()
@@ -310,7 +317,7 @@ def mark_no_show_endpoint(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_facility_scope(user, booking.facility_id)
+        verify_facility_access(db, user, booking.facility_id, allow_staff=True)
         booking_service.mark_no_show(
             db,
             user,

@@ -42,7 +42,7 @@ def test_list_users_rbac_and_scoping(client, auth):
     # Manager1 cannot query facility 2 -> 403
     m1_cross = client.get("/api/v1/users?facility_id=2", headers=auth["manager1"])
     assert m1_cross.status_code == 403
-    assert m1_cross.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert m1_cross.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     # Admin sees all 6 seeded users and can filter by role/facility/search
     admin_res = client.get("/api/v1/users", headers=auth["admin"])

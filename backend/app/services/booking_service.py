@@ -174,7 +174,7 @@ def create_online_or_walkin(
     if payload.source == "WALK_IN":
         if actor.role not in ("STAFF", "MANAGER", "ADMIN"):
             raise ApiError(403, "INSUFFICIENT_PERMISSION", "Chỉ nhân viên mới được tạo đơn khách vãng lai.")
-        enforce_facility_scope(actor, facility.id)
+        enforce_facility_scope(actor, facility.id, db=db)
         customer_id = payload.customer_id
     else:
         if actor.role == "CUSTOMER":
@@ -182,7 +182,7 @@ def create_online_or_walkin(
         else:
             if payload.customer_id is None:
                 raise ApiError(422, "CUSTOMER_REQUIRED", "Staff tạo đơn online phải truyền customer_id.")
-            enforce_facility_scope(actor, facility.id)
+            enforce_facility_scope(actor, facility.id, db=db)
             customer_id = payload.customer_id
     _validate_customer(db, customer_id)
     if customer_id is None and payload.source == "ONLINE":
@@ -280,14 +280,14 @@ def create_recurring(
     if payload.source == "WALK_IN":
         if actor.role not in ("STAFF", "MANAGER", "ADMIN"):
             raise ApiError(403, "INSUFFICIENT_PERMISSION", "Chỉ nhân viên mới được tạo đơn khách vãng lai.")
-        enforce_facility_scope(actor, facility.id)
+        enforce_facility_scope(actor, facility.id, db=db)
         customer_id = None
     else:
         customer_id = actor.id if actor.role == "CUSTOMER" else None
         if customer_id is None:
             raise ApiError(422, "CUSTOMER_REQUIRED", "Staff tạo lịch định kỳ phải thao tác qua đơn có customer_id.")
         if actor.role != "CUSTOMER":
-            enforce_facility_scope(actor, facility.id)
+            enforce_facility_scope(actor, facility.id, db=db)
 
     today = now_naive().date()
     if payload.start_date < today:

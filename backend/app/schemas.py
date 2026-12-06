@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 TIME_PATTERN = r"^([01]\d|2[0-3]):[0-5]\d$"
-PHONE_PATTERN = r"^\+?[0-9]{8,20}$"
+PHONE_PATTERN = r"^(?:0|\+84)[35789]\d{8}$"
 EMAIL_PATTERN = r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
 
 SportType = Literal["FOOTBALL", "BADMINTON", "PICKLEBALL", "TENNIS"]

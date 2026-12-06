@@ -4,6 +4,7 @@ import {
   CalendarDays,
   CheckCircle2,
   Coffee,
+  Loader2,
   Lock,
   MapPin,
   Radio,
@@ -19,6 +20,7 @@ import {
   getTodayISO,
   SPORT_META,
 } from '../../utils/timeAndPrice';
+import { ErrorBoundary } from '../shared/ErrorBoundary';
 import { StatusLegend } from '../shared/StatusLegend';
 import { TimeSlotMatrix } from '../shared/TimeSlotMatrix';
 import { StaffPosDrawer } from './StaffPosDrawer';
@@ -27,7 +29,9 @@ import { WalkInModal } from './WalkInModal';
 export const StaffPortal: React.FC = () => {
   const {
     roleConfig,
+    assignedFacilities,
     assignedFacilityId,
+    setAssignedFacilityId,
     adminFacilityFilter,
     facilities,
     courts,
@@ -35,6 +39,7 @@ export const StaffPortal: React.FC = () => {
     maintenanceBlocks,
     availabilityMap,
     fetchAvailabilityForDate,
+    isLoading,
     createWalkInBooking,
   } = useSportHub();
 
@@ -63,6 +68,20 @@ export const StaffPortal: React.FC = () => {
     }
   }, [roleConfig.facilityScope, adminFacilityFilter, facilities, superAdminFacilityId]);
 
+  const scopedFacilities = useMemo(() => {
+    if (assignedFacilities.length > 0) {
+      return assignedFacilities.map((af) => {
+        const matched = facilities.find((f) => f.id === af.facilityId);
+        return {
+          id: af.facilityId,
+          name: matched?.name ?? af.facilityName,
+        };
+      });
+    }
+    const fallback = facilities.find((f) => f.id === assignedFacilityId) ?? facilities[0];
+    return fallback ? [{ id: fallback.id, name: fallback.name }] : [];
+  }, [assignedFacilities, facilities, assignedFacilityId]);
+
   const facilityId =
     roleConfig.facilityScope === 'all' ? superAdminFacilityId : assignedFacilityId;
 
@@ -71,13 +90,26 @@ export const StaffPortal: React.FC = () => {
     [facilities, facilityId]
   );
 
+  const currentFacilityDisplayName =
+    currentFacility?.name ??
+    scopedFacilities.find((f) => f.id === facilityId)?.name ??
+    '';
+
   const [sportFilter, setSportFilter] = useState<'ALL' | SportType>('ALL');
   const [selectedDate, setSelectedDate] = useState(next7Days[0].iso);
+  const [isLoadingAvailability, setIsLoadingAvailability] = useState(false);
 
   // Fetch live availability from TiDB whenever facilityId or selectedDate changes
   useEffect(() => {
     if (!facilityId || !selectedDate) return;
-    void fetchAvailabilityForDate(facilityId, selectedDate);
+    let active = true;
+    setIsLoadingAvailability(true);
+    void fetchAvailabilityForDate(facilityId, selectedDate).finally(() => {
+      if (active) setIsLoadingAvailability(false);
+    });
+    return () => {
+      active = false;
+    };
   }, [facilityId, selectedDate, fetchAvailabilityForDate]);
 
   const currentAvailability = useMemo(
@@ -283,21 +315,63 @@ export const StaffPortal: React.FC = () => {
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
         <div className="flex flex-wrap items-center gap-2.5">
           {roleConfig.facilityScope === 'single_assigned' ? (
-            <div
-              title="Nhân viên chỉ được điều phối tại cơ sở được gán"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900"
-            >
-              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-              <span>Cơ sở trực được gán: {currentFacility?.name}</span>
-            </div>
+            scopedFacilities.length > 1 ? (
+              <div className="flex items-center gap-1.5">
+                <MapPin className="h-4 w-4 text-amber-600" />
+                <select
+                  aria-label="Chọn cơ sở trực được phân công"
+                  value={facilityId}
+                  onChange={(e) => {
+                    setAssignedFacilityId(e.target.value);
+                    setSelectedBookingId(null);
+                  }}
+                  className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900 outline-none focus:border-amber-500"
+                >
+                  {scopedFacilities.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      Cơ sở trực: {f.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div
+                title="Nhân viên chỉ được điều phối tại cơ sở được gán"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900"
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span>Cơ sở trực được gán: {currentFacilityDisplayName}</span>
+              </div>
+            )
           ) : roleConfig.facilityScope === 'single_managed' ? (
-            <div
-              title="Quản lý cơ sở chỉ điều phối tại cơ sở phụ trách"
-              className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900"
-            >
-              <Lock className="h-3.5 w-3.5 shrink-0 text-blue-600" />
-              <span>Cơ sở quản lý: {currentFacility?.name}</span>
-            </div>
+            scopedFacilities.length > 1 ? (
+              <div className="flex items-center gap-1.5">
+                <MapPin className="h-4 w-4 text-blue-600" />
+                <select
+                  aria-label="Chọn cơ sở phụ trách"
+                  value={facilityId}
+                  onChange={(e) => {
+                    setAssignedFacilityId(e.target.value);
+                    setSelectedBookingId(null);
+                  }}
+                  className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900 outline-none focus:border-blue-500"
+                >
+                  {scopedFacilities.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      Cơ sở quản lý: {f.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div
+                title="Quản lý cơ sở chỉ điều phối tại cơ sở phụ trách"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-bold text-blue-900"
+              >
+                <Lock className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+                <span>Cơ sở quản lý: {currentFacilityDisplayName}</span>
+              </div>
+            )
           ) : (
             <div className="flex items-center gap-1.5">
               <MapPin className="h-4 w-4 text-emerald-600" />
@@ -366,20 +440,42 @@ export const StaffPortal: React.FC = () => {
       {/* Main Split: Live Dispatch Matrix (Left 8) + POS & Checkout Drawer (Right 4) */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         <div className="space-y-3 xl:col-span-8">
-          <StatusLegend compact />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex-1">
+              <StatusLegend compact />
+            </div>
+            {isLoadingAvailability && (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] font-bold text-blue-700">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Đang đồng bộ lưới sân...
+              </span>
+            )}
+          </div>
 
-          <TimeSlotMatrix
-            mode="STAFF"
-            date={selectedDate}
-            courts={visibleCourts}
-            allCourts={courts}
-            bookings={bookings}
-            maintenanceBlocks={maintenanceBlocks}
-            availability={currentAvailability}
-            selectedBookingId={selectedBooking?.id ?? null}
-            onStaffEmptySlotClick={(court, slot) => setWalkInTarget({ court, slot })}
-            onStaffBookingClick={(booking) => setSelectedBookingId(booking.id)}
-          />
+          <ErrorBoundary
+            title="Lưới điều phối sân tạm thời gặp sự cố"
+            description="Nhấn Thử lại để tải lại lưới điều phối ca trực."
+            resetKeys={[facilityId, sportFilter, selectedDate]}
+            onReset={() => {
+              if (facilityId && selectedDate) {
+                void fetchAvailabilityForDate(facilityId, selectedDate);
+              }
+            }}
+          >
+            <TimeSlotMatrix
+              mode="STAFF"
+              date={selectedDate}
+              courts={visibleCourts}
+              allCourts={courts}
+              bookings={bookings}
+              maintenanceBlocks={maintenanceBlocks}
+              availability={currentAvailability}
+              isLoading={isLoading && courts.length === 0}
+              selectedBookingId={selectedBooking?.id ?? null}
+              onStaffEmptySlotClick={(court, slot) => setWalkInTarget({ court, slot })}
+              onStaffBookingClick={(booking) => setSelectedBookingId(booking.id)}
+            />
+          </ErrorBoundary>
 
           <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
             <span className="inline-flex items-center gap-1.5">

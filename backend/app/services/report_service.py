@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..models import AuditLog, Booking, BookingSlot, Court, CourtBlock, Payment, User
+from ..security import SUPER_ADMIN_ROLES, get_user_facility_ids
 from ..timeutil import combine, hhmm_to_minutes, iso, now_naive, now_vn
 
 PEAK_START_MIN = 17 * 60
@@ -22,15 +23,16 @@ def _percent(part: int, total: int) -> float:
     return round(part * 100 / total, 2)
 
 
-def _scope_facility_ids(user, facility_id: int | None) -> list[int] | None:
-    """None = toàn hệ thống (chỉ Admin)."""
-    if user.role == "ADMIN":
+def _scope_facility_ids(db: Session, user, facility_id: int | None) -> list[int] | None:
+    """None = toàn hệ thống (chỉ SUPER_ADMIN / ADMIN)."""
+    if user.role in SUPER_ADMIN_ROLES:
         return [facility_id] if facility_id else None
-    if user.facility_id is None:
+    allowed_ids = get_user_facility_ids(db, user)
+    if not allowed_ids:
         return []
-    if facility_id and facility_id != user.facility_id:
-        return []
-    return [user.facility_id]
+    if facility_id:
+        return [facility_id] if facility_id in allowed_ids else []
+    return list(allowed_ids)
 
 
 def revenue_report(
@@ -42,7 +44,7 @@ def revenue_report(
     date_to: date,
     group_by: str = "day",
 ) -> dict:
-    facility_ids = _scope_facility_ids(user, facility_id)
+    facility_ids = _scope_facility_ids(db, user, facility_id)
     query = select(Booking).where(Booking.booking_status.in_(REVENUE_STATUSES))
     if facility_ids is not None:
         query = query.where(Booking.facility_id.in_(facility_ids))
@@ -174,7 +176,7 @@ def occupancy_report(
     date_from: date,
     date_to: date,
 ) -> dict:
-    facility_ids = _scope_facility_ids(user, facility_id)
+    facility_ids = _scope_facility_ids(db, user, facility_id)
     court_query = select(Court)
     if facility_ids is not None:
         court_query = court_query.where(Court.facility_id.in_(facility_ids))
@@ -316,7 +318,7 @@ def debts_report(
     facility_id: int | None,
     only_recurring: bool = False,
 ) -> dict:
-    facility_ids = _scope_facility_ids(user, facility_id)
+    facility_ids = _scope_facility_ids(db, user, facility_id)
     query = select(Booking).where(Booking.booking_status.in_(("CONFIRMED", "CHECKED_IN")))
     if facility_ids is not None:
         query = query.where(Booking.facility_id.in_(facility_ids))
@@ -384,8 +386,9 @@ def audit_log_report(
     limit: int,
 ) -> tuple[list[dict], int]:
     query = select(AuditLog)
-    if user.role != "ADMIN":
-        query = query.where(AuditLog.facility_id == user.facility_id)
+    if user.role not in SUPER_ADMIN_ROLES:
+        allowed_ids = get_user_facility_ids(db, user)
+        query = query.where(AuditLog.facility_id.in_(allowed_ids or (-1,)))
     if actor_id:
         query = query.where(AuditLog.actor_id == actor_id)
     if action:

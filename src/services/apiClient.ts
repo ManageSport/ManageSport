@@ -108,7 +108,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
 
   // 403 Authorization
   INSUFFICIENT_PERMISSION: 'Bạn không có quyền thực hiện thao tác này.',
-  ACCOUNT_DISABLED: 'Tài khoản của bạn hiện đang bị khóa.',
+  ACCOUNT_DISABLED: 'Tài khoản đã bị vô hiệu hóa hoặc khóa.',
+  FACILITY_ACCESS_DENIED: 'Bạn không có quyền truy cập cơ sở này.',
 
   // 404 Not Found
   RESOURCE_NOT_FOUND: 'Không tìm thấy dữ liệu yêu cầu.',
@@ -196,6 +197,12 @@ const GENERIC_ENGLISH_MESSAGES = new Set([
   'not authenticated',
 ]);
 
+const FORCE_LOCALIZED_ERROR_CODES = new Set([
+  'ACCOUNT_DISABLED',
+  'FACILITY_ACCESS_DENIED',
+  'TOKEN_REVOKED',
+]);
+
 export function getFriendlyErrorMessage(
   status: number,
   code: string,
@@ -203,6 +210,10 @@ export function getFriendlyErrorMessage(
 ): string {
   const normalizedCode = code.trim().toUpperCase();
   const trimmedServer = serverMessage?.trim();
+
+  if (FORCE_LOCALIZED_ERROR_CODES.has(normalizedCode) && ERROR_CODE_MESSAGES[normalizedCode]) {
+    return ERROR_CODE_MESSAGES[normalizedCode];
+  }
 
   // Preserve specific, contextual messages from backend (e.g. exact stock/min-order/time conflict details)
   // while replacing empty or generic English HTTP messages with friendly Vietnamese equivalents.
@@ -251,42 +262,101 @@ export function isApiError(error: unknown): error is ApiError {
 }
 
 // ---------------------------------------------------------------------------
-// Auth Token Storage & onAuthLost Callback
+// Auth Token Storage (localStorage / sessionStorage) & onAuthLost Callback
 // ---------------------------------------------------------------------------
+
+export type TokenStorageKind = 'local' | 'session';
 
 let memoryAccessToken: string | null = null;
 let memoryRefreshToken: string | null = null;
+let preferredStorageKind: TokenStorageKind = 'local';
 let primaryAuthLostCallback: (() => void) | null = null;
 const authLostListeners = new Set<() => void>();
 
-function readStorage(key: string): string | null {
+function getWebStorage(kind: TokenStorageKind): Storage | null {
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      return window.localStorage.getItem(key);
+    if (typeof window === 'undefined') return null;
+    return kind === 'local' ? window.localStorage : window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function safeGetItem(storage: Storage | null, key: string): string | null {
+  if (!storage) return null;
+  try {
+    const val = storage.getItem(key);
+    return val && val.trim().length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeSetItem(storage: Storage | null, key: string, value: string | null): void {
+  if (!storage) return;
+  try {
+    if (value === null || value === '') {
+      storage.removeItem(key);
+    } else {
+      storage.setItem(key, value);
     }
   } catch {
-    // Ignore storage access errors (private mode / restricted env)
+    // Ignore storage write errors (private mode / quota)
   }
+}
+
+/**
+ * Detect which browser storage currently holds active auth tokens.
+ * Falls back to `preferredStorageKind` when no tokens are persisted yet.
+ */
+export function getActiveTokenStorageKind(): TokenStorageKind {
+  const local = getWebStorage('local');
+  if (
+    safeGetItem(local, ACCESS_TOKEN_STORAGE_KEY) ||
+    safeGetItem(local, REFRESH_TOKEN_STORAGE_KEY)
+  ) {
+    return 'local';
+  }
+  const session = getWebStorage('session');
+  if (
+    safeGetItem(session, ACCESS_TOKEN_STORAGE_KEY) ||
+    safeGetItem(session, REFRESH_TOKEN_STORAGE_KEY)
+  ) {
+    return 'session';
+  }
+  return preferredStorageKind;
+}
+
+export function isRememberMeSession(): boolean {
+  return getActiveTokenStorageKind() === 'local';
+}
+
+function readStorage(key: string): string | null {
+  const fromLocal = safeGetItem(getWebStorage('local'), key);
+  if (fromLocal) return fromLocal;
+  const fromSession = safeGetItem(getWebStorage('session'), key);
+  if (fromSession) return fromSession;
   return key === ACCESS_TOKEN_STORAGE_KEY ? memoryAccessToken : memoryRefreshToken;
 }
 
-function writeStorage(key: string, value: string | null): void {
+function writeStorage(key: string, value: string | null, kind?: TokenStorageKind): void {
   if (key === ACCESS_TOKEN_STORAGE_KEY) {
     memoryAccessToken = value;
   } else if (key === REFRESH_TOKEN_STORAGE_KEY) {
     memoryRefreshToken = value;
   }
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      if (value === null || value === '') {
-        window.localStorage.removeItem(key);
-      } else {
-        window.localStorage.setItem(key, value);
-      }
-    }
-  } catch {
-    // Ignore storage write errors
+
+  if (value === null || value === '') {
+    safeSetItem(getWebStorage('local'), key, null);
+    safeSetItem(getWebStorage('session'), key, null);
+    return;
   }
+
+  const targetKind = kind ?? getActiveTokenStorageKind();
+  const otherKind: TokenStorageKind = targetKind === 'local' ? 'session' : 'local';
+  preferredStorageKind = targetKind;
+  safeSetItem(getWebStorage(targetKind), key, value);
+  safeSetItem(getWebStorage(otherKind), key, null);
 }
 
 export function getAccessToken(): string | null {
@@ -299,29 +369,47 @@ export function getRefreshToken(): string | null {
   return token && token.trim().length > 0 ? token : null;
 }
 
-export function setAccessToken(token: string | null): void {
-  writeStorage(ACCESS_TOKEN_STORAGE_KEY, token?.trim() || null);
+export function setAccessToken(token: string | null, rememberMe?: boolean): void {
+  const kind: TokenStorageKind | undefined =
+    rememberMe === undefined ? undefined : rememberMe ? 'local' : 'session';
+  writeStorage(ACCESS_TOKEN_STORAGE_KEY, token?.trim() || null, kind);
 }
 
-export function setRefreshToken(token: string | null): void {
-  writeStorage(REFRESH_TOKEN_STORAGE_KEY, token?.trim() || null);
+export function setRefreshToken(token: string | null, rememberMe?: boolean): void {
+  const kind: TokenStorageKind | undefined =
+    rememberMe === undefined ? undefined : rememberMe ? 'local' : 'session';
+  writeStorage(REFRESH_TOKEN_STORAGE_KEY, token?.trim() || null, kind);
 }
 
 export interface AuthTokenPair {
   accessToken: string;
   refreshToken?: string | null;
+  rememberMe?: boolean;
 }
 
-export function setAuthTokens(tokens: AuthTokenPair): void {
-  setAccessToken(tokens.accessToken);
+export function setAuthTokens(tokens: AuthTokenPair, rememberMe?: boolean): void {
+  const effectiveRemember = rememberMe ?? tokens.rememberMe;
+  const targetKind: TokenStorageKind =
+    effectiveRemember === undefined
+      ? getActiveTokenStorageKind()
+      : effectiveRemember
+        ? 'local'
+        : 'session';
+
+  preferredStorageKind = targetKind;
+  writeStorage(ACCESS_TOKEN_STORAGE_KEY, tokens.accessToken?.trim() || null, targetKind);
   if (tokens.refreshToken !== undefined) {
-    setRefreshToken(tokens.refreshToken);
+    writeStorage(REFRESH_TOKEN_STORAGE_KEY, tokens.refreshToken?.trim() || null, targetKind);
   }
 }
 
 export function clearAuthTokens(): void {
-  writeStorage(ACCESS_TOKEN_STORAGE_KEY, null);
-  writeStorage(REFRESH_TOKEN_STORAGE_KEY, null);
+  memoryAccessToken = null;
+  memoryRefreshToken = null;
+  safeSetItem(getWebStorage('local'), ACCESS_TOKEN_STORAGE_KEY, null);
+  safeSetItem(getWebStorage('local'), REFRESH_TOKEN_STORAGE_KEY, null);
+  safeSetItem(getWebStorage('session'), ACCESS_TOKEN_STORAGE_KEY, null);
+  safeSetItem(getWebStorage('session'), REFRESH_TOKEN_STORAGE_KEY, null);
 }
 
 export function hasAuthTokens(): boolean {
@@ -550,6 +638,7 @@ async function refreshAccessToken(): Promise<string> {
     return inFlightRefreshPromise;
   }
 
+  const activeStorageKind = getActiveTokenStorageKind();
   const refreshToken = getRefreshToken();
   if (!refreshToken) {
     clearAuthTokens();
@@ -598,10 +687,14 @@ async function refreshAccessToken(): Promise<string> {
         throw new ApiError(401, 'INVALID_TOKEN', getFriendlyErrorMessage(401, 'INVALID_TOKEN'));
       }
 
-      setAuthTokens({
-        accessToken: nextAccessToken,
-        ...(nextRefreshToken !== undefined ? { refreshToken: nextRefreshToken } : {}),
-      });
+      // Save both new access_token and rotated refresh_token in the SAME active storage
+      setAuthTokens(
+        {
+          accessToken: nextAccessToken,
+          ...(nextRefreshToken !== undefined ? { refreshToken: nextRefreshToken } : {}),
+        },
+        activeStorageKind === 'local',
+      );
 
       return nextAccessToken;
     } catch (error) {
@@ -721,6 +814,16 @@ async function executeRequest<T, P = ApiPagination>(
     if (canAttemptRefresh) {
       const freshAccessToken = await refreshAccessToken();
       return executeRequest<T, P>(path, options, true, idempotencyKeyToUse, freshAccessToken);
+    }
+
+    if (
+      !options.skipAuth &&
+      !AUTH_BYPASS_PATHS.has(normalizedPath) &&
+      ((response.status === 401 && info.code === 'TOKEN_REVOKED') ||
+        (response.status === 403 && info.code === 'ACCOUNT_DISABLED'))
+    ) {
+      clearAuthTokens();
+      notifyAuthLost();
     }
 
     throw new ApiError(

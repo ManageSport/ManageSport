@@ -39,6 +39,7 @@ import {
   slotToTime,
   SPORT_META,
 } from '../../utils/timeAndPrice';
+import { ErrorBoundary } from '../shared/ErrorBoundary';
 import { StatusLegend } from '../shared/StatusLegend';
 import { type CustomerSelection, TimeSlotMatrix } from '../shared/TimeSlotMatrix';
 import { HoldPaymentModal } from './HoldPaymentModal';
@@ -74,6 +75,9 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     promoCodes,
     availabilityMap,
     fetchAvailabilityForDate,
+    isLoading,
+    apiError,
+    refreshAllData,
     previewBookingPrice,
     validateVoucherCode,
     createHoldBookings,
@@ -110,7 +114,9 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
   const [isPreviewingPrice, setIsPreviewingPrice] = useState(false);
 
   const depositOptions =
-    systemPolicy.depositOptions.length > 0 ? systemPolicy.depositOptions : [30, 50];
+    Array.isArray(systemPolicy?.depositOptions) && systemPolicy.depositOptions.length > 0
+      ? systemPolicy.depositOptions
+      : [30, 50];
   const [depositPercent, setDepositPercent] = useState<number>(depositOptions[0] ?? 30);
   const [customerName, setCustomerName] = useState(customerProfile.name);
   const [customerPhone, setCustomerPhone] = useState(customerProfile.phone);
@@ -127,6 +133,33 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       setFacilityId(facilities[0].id);
     }
   }, [facilities, facilityId]);
+
+  // When switching facilities, if current sport has 0 courts at that facility, auto-pick first available sport
+  const facilitySports = useMemo(() => {
+    if (!facilityId) return [] as SportType[];
+    const set = new Set<SportType>();
+    for (const c of courts) {
+      if (c.facilityId === facilityId) set.add(c.sport);
+    }
+    return Array.from(set);
+  }, [courts, facilityId]);
+
+  const handleFacilityChange = (nextFacilityId: string) => {
+    setFacilityId(nextFacilityId);
+    setSelection(null);
+    const nextFacCourts = courts.filter((c) => c.facilityId === nextFacilityId);
+    if (nextFacCourts.length > 0 && !nextFacCourts.some((c) => c.sport === sport)) {
+      setSport(nextFacCourts[0].sport);
+    }
+  };
+
+  useEffect(() => {
+    if (facilitySports.length > 0 && !facilitySports.includes(sport) && !selection) {
+      setSport(facilitySports[0]);
+    }
+    // Only auto-adjust when facilityId or available sports for that facility change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [facilityId, facilitySports.join(',')]);
 
   // Fetch live availability from FastAPI/TiDB whenever facilityId or selectedDate changes
   useEffect(() => {
@@ -231,9 +264,9 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     setValidatedVoucher(null);
   }, [selection?.courtId, selection?.startSlot, selection?.slotCount, selectedDate, facilityId]);
 
-  // Fetch server-calculated dynamic price breakdown whenever a slot range is selected
+  // Fetch server-calculated dynamic price breakdown whenever a slot range is selected (authenticated users)
   useEffect(() => {
-    if (!facilityId || currentBookingItems.length === 0) {
+    if (isGuest || !facilityId || currentBookingItems.length === 0) {
       setServerPricePreview(null);
       setIsPreviewingPrice(false);
       return;
@@ -257,7 +290,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     return () => {
       active = false;
     };
-  }, [facilityId, currentBookingItems, appliedPromo?.code, previewBookingPrice]);
+  }, [isGuest, facilityId, currentBookingItems, appliedPromo?.code, previewBookingPrice]);
 
   const myBookingsCount = useMemo(
     () =>
@@ -267,10 +300,26 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
     [bookings]
   );
 
-  // Handle contiguous slot selection on matrix
+  // Handle contiguous slot selection on matrix (respects 30-min or 60-min facility slot step)
   const handleSelectSlot = (court: Court, slot: number) => {
+    const stepSlots = selectedFacility?.slotStepMinutes === 60 ? 2 : 1;
+    const alignedStart = Math.floor(slot / stepSlots) * stepSlots;
+
     if (!selection || selection.courtId !== court.id) {
-      setSelection({ courtId: court.id, startSlot: slot, slotCount: 1 });
+      const ok = isRangeAvailable(
+        court,
+        selectedDate,
+        alignedStart,
+        stepSlots,
+        courts,
+        bookings,
+        maintenanceBlocks,
+        undefined,
+        currentAvailability
+      );
+      if (ok) {
+        setSelection({ courtId: court.id, startSlot: alignedStart, slotCount: stepSlots });
+      }
       return;
     }
 
@@ -278,29 +327,29 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
 
     // Clicking inside selection
     if (slot >= selection.startSlot && slot <= endSlot) {
-      if (selection.slotCount === 1) {
+      if (selection.slotCount <= stepSlots) {
         setSelection(null);
-      } else if (slot === selection.startSlot) {
+      } else if (alignedStart === selection.startSlot) {
         setSelection({
           courtId: court.id,
-          startSlot: selection.startSlot + 1,
-          slotCount: selection.slotCount - 1,
+          startSlot: selection.startSlot + stepSlots,
+          slotCount: selection.slotCount - stepSlots,
         });
-      } else if (slot === endSlot) {
+      } else if (alignedStart + stepSlots - 1 === endSlot) {
         setSelection({
           courtId: court.id,
           startSlot: selection.startSlot,
-          slotCount: selection.slotCount - 1,
+          slotCount: selection.slotCount - stepSlots,
         });
       } else {
-        setSelection({ courtId: court.id, startSlot: slot, slotCount: 1 });
+        setSelection({ courtId: court.id, startSlot: alignedStart, slotCount: stepSlots });
       }
       return;
     }
 
-    // Try extending range contiguously
-    const newStart = Math.min(selection.startSlot, slot);
-    const newEnd = Math.max(endSlot, slot);
+    // Try extending range contiguously (aligned to facility stepSlots)
+    const newStart = Math.min(selection.startSlot, alignedStart);
+    const newEnd = Math.max(endSlot, alignedStart + stepSlots - 1);
     const newCount = newEnd - newStart + 1;
 
     if (newCount > 8) {
@@ -328,7 +377,7 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
       setSelection({ courtId: court.id, startSlot: newStart, slotCount: newCount });
     } else {
       // Jump to new start if slots in between are blocked
-      setSelection({ courtId: court.id, startSlot: slot, slotCount: 1 });
+      setSelection({ courtId: court.id, startSlot: alignedStart, slotCount: stepSlots });
       pushToast({
         type: 'info',
         title: 'Đã chuyển vùng chọn',
@@ -731,17 +780,21 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
               </label>
               <select
                 value={facilityId}
-                onChange={(e) => {
-                  setFacilityId(e.target.value);
-                  setSelection(null);
-                }}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm font-semibold text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white"
+                disabled={facilities.length === 0}
+                onChange={(e) => handleFacilityChange(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm font-semibold text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white disabled:opacity-60"
               >
-                {facilities.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name} (★ {f.rating})
+                {facilities.length === 0 ? (
+                  <option value="">
+                    {isLoading ? 'Đang tải danh sách cơ sở...' : 'Chưa có cơ sở khả dụng'}
                   </option>
-                ))}
+                ) : (
+                  facilities.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name} (★ {f.rating})
+                    </option>
+                  ))
+                )}
               </select>
             </div>
 
@@ -831,17 +884,47 @@ export const CustomerPortal: React.FC<CustomerPortalProps> = ({ onOpenAuthModal 
                 )}
               </div>
 
-              <TimeSlotMatrix
-                mode="CUSTOMER"
-                date={selectedDate}
-                courts={filteredCourts}
-                allCourts={courts}
-                bookings={bookings}
-                maintenanceBlocks={maintenanceBlocks}
-                availability={currentAvailability}
-                selection={selection}
-                onSelectSlot={handleSelectSlot}
-              />
+              {apiError && facilities.length === 0 && !isLoading ? (
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-rose-200 bg-white px-6 py-12 text-center shadow-xs">
+                  <AlertCircle className="h-9 w-9 text-rose-500" />
+                  <p className="mt-3 text-sm font-bold text-slate-900">
+                    Không thể tải dữ liệu lưới lịch
+                  </p>
+                  <p className="mt-1 max-w-md text-xs text-slate-600">{apiError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void refreshAllData()}
+                    className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700"
+                  >
+                    Thử tải lại dữ liệu
+                  </button>
+                </div>
+              ) : (
+                <ErrorBoundary
+                  title="Lưới lịch tạm thời gặp lỗi hiển thị"
+                  description="Đã có lỗi khi dựng lưới khung giờ. Nhấn Thử lại để khôi phục ngay."
+                  resetKeys={[facilityId, sport, selectedDate]}
+                  onReset={() => {
+                    setSelection(null);
+                    if (facilityId && selectedDate) {
+                      void fetchAvailabilityForDate(facilityId, selectedDate);
+                    }
+                  }}
+                >
+                  <TimeSlotMatrix
+                    mode="CUSTOMER"
+                    date={selectedDate}
+                    courts={filteredCourts}
+                    allCourts={courts}
+                    bookings={bookings}
+                    maintenanceBlocks={maintenanceBlocks}
+                    availability={currentAvailability}
+                    isLoading={isLoading && courts.length === 0}
+                    selection={selection}
+                    onSelectSlot={handleSelectSlot}
+                  />
+                </ErrorBoundary>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
                 <span className="inline-flex items-center gap-1.5">

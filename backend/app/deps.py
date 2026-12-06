@@ -7,14 +7,18 @@ from sqlalchemy.orm import Session
 
 from .db import get_db
 from .errors import ApiError
-from .models import Booking, Facility, User
+from .models import Booking, Facility, FacilityStaff, User
 from .security import (
     CurrentUser,
     MANAGER_ROLES,
     STAFF_ROLES,
     SUPER_ADMIN_ROLES,
+    build_current_user,
     decode_token,
+    get_current_active_user,
     get_current_user,
+    require_roles,
+    verify_facility_access,
 )
 
 
@@ -43,7 +47,7 @@ def pagination_params(
     return page, limit
 
 
-def get_optional_user(request: Request, db: Session = Depends(get_db)) -> CurrentUser | None:
+def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -> CurrentUser | None:
     """Auth tùy chọn cho endpoint public: có token hợp lệ thì trả user, không thì None."""
     header = request.headers.get("Authorization", "")
     if not header.lower().startswith("bearer "):
@@ -55,20 +59,18 @@ def get_optional_user(request: Request, db: Session = Depends(get_db)) -> Curren
         payload = decode_token(token)
     except ApiError:
         return None
+    if payload.get("type") != "access":
+        return None
     user = db.get(User, int(payload.get("sub", 0)))
     if user is None or user.status != "ACTIVE":
         return None
-    return CurrentUser(
-        id=user.id,
-        role=user.role,
-        facility_id=user.facility_id,
-        full_name=user.full_name,
-        phone=user.phone,
-        membership_tier=user.membership_tier,
-    )
+    return build_current_user(db, user)
 
 
-def require_super_admin(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+get_optional_user = get_current_user_optional
+
+
+def require_super_admin(user: CurrentUser = Depends(get_current_active_user)) -> CurrentUser:
     """Cho phép SUPER_ADMIN / ADMIN; các vai trò khác trả 403 INSUFFICIENT_PERMISSION.
 
     Có thể dùng trực tiếp `require_super_admin(user)` hoặc làm FastAPI dependency
@@ -89,24 +91,15 @@ def require_facility_access(
     facility_id: int,
     *,
     allow_staff: bool = False,
+    db: Session | None = None,
 ) -> None:
-    """Kiểm tra quyền quản lý trên cơ sở:
+    """Kiểm tra quyền quản lý trên cơ sở (Layer 1 role + Layer 2 facility_staffs):
     - SUPER_ADMIN / ADMIN: mọi cơ sở.
-    - BRANCH_MANAGER / MANAGER: chỉ khi user.facility_id == facility_id.
-    - STAFF (nếu allow_staff=True): chỉ khi user.facility_id == facility_id.
-    - Ngược lại: 403 INSUFFICIENT_PERMISSION.
+    - BRANCH_MANAGER / MANAGER: chỉ khi được gán trên cơ sở đó (403 FACILITY_ACCESS_DENIED).
+    - STAFF (nếu allow_staff=True): chỉ khi được gán trên cơ sở đó (403 FACILITY_ACCESS_DENIED).
+    - Role không được phép (ví dụ CUSTOMER hoặc STAFF khi allow_staff=False): 403 INSUFFICIENT_PERMISSION.
     """
-    if user.role in SUPER_ADMIN_ROLES:
-        return
-    allowed_scoped_roles = MANAGER_ROLES | (STAFF_ROLES if allow_staff else frozenset())
-    if user.role in allowed_scoped_roles and user.facility_id is not None and user.facility_id == facility_id:
-        return
-    raise ApiError(
-        403,
-        "INSUFFICIENT_PERMISSION",
-        "Bạn không có quyền thao tác trên cơ sở này.",
-        [{"facility_id": facility_id, "assigned_facility_id": user.facility_id}],
-    )
+    verify_facility_access(db, user, facility_id, allow_staff=allow_staff)
 
 
 ensure_facility_scope = require_facility_access

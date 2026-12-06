@@ -12,7 +12,7 @@ from ..config import API_PREFIX
 from ..db import get_db
 from ..deps import get_facility_or_404, get_trace_id, pagination_params
 from ..errors import ApiError, paginated, success
-from ..security import CurrentUser, enforce_facility_scope, require_roles
+from ..security import CurrentUser, require_roles, verify_facility_access
 from ..services import report_service
 from ..timeutil import now_vn, paginate, today_vn
 
@@ -43,7 +43,7 @@ def revenue_report(
     start, end = _resolve_period(date_from, date_to)
     if facility_id:
         get_facility_or_404(db, facility_id)
-        enforce_facility_scope(user, facility_id)
+        verify_facility_access(db, user, facility_id, allow_staff=False)
     data = report_service.revenue_report(
         db, user, facility_id=facility_id, date_from=start, date_to=end, group_by=group_by
     )
@@ -62,7 +62,7 @@ def occupancy_report(
     start, end = _resolve_period(date_from, date_to)
     if facility_id:
         get_facility_or_404(db, facility_id)
-        enforce_facility_scope(user, facility_id)
+        verify_facility_access(db, user, facility_id, allow_staff=False)
     data = report_service.occupancy_report(
         db, user, facility_id=facility_id, date_from=start, date_to=end
     )
@@ -79,7 +79,7 @@ def debts_report(
 ):
     if facility_id:
         get_facility_or_404(db, facility_id)
-        enforce_facility_scope(user, facility_id)
+        verify_facility_access(db, user, facility_id, allow_staff=False)
     data = report_service.debts_report(
         db, user, facility_id=facility_id, only_recurring=only_recurring
     )

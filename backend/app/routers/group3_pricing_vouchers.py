@@ -27,7 +27,14 @@ from ..schemas import (
     VoucherCreate,
     VoucherValidateRequest,
 )
-from ..security import CurrentUser, MANAGER_ROLES, SUPER_ADMIN_ROLES, enforce_facility_scope, get_current_user
+from ..security import (
+    CurrentUser,
+    MANAGER_ROLES,
+    SUPER_ADMIN_ROLES,
+    enforce_facility_scope,
+    get_current_user,
+    get_user_facility_ids,
+)
 from ..serializers import court_name
 from ..timeutil import hhmm_to_minutes, iso, ranges_overlap
 
@@ -177,7 +184,7 @@ def create_pricing_rule(
     user: CurrentUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    require_facility_access(user, facility_id)
+    require_facility_access(user, facility_id, db=db)
     get_facility_or_404(db, facility_id)
     _validate_court_in_facility(db, facility_id, payload.court_id)
 
@@ -241,7 +248,7 @@ def update_pricing_rule(
     rule = db.get(PricingRule, rule_id)
     if rule is None:
         raise ApiError(404, "RESOURCE_NOT_FOUND", f"Không tìm thấy quy tắc giá id={rule_id}.")
-    require_facility_access(user, rule.facility_id)
+    require_facility_access(user, rule.facility_id, db=db)
 
     before = _pricing_rule_payload(db, rule)
     updates = payload.model_dump(exclude_unset=True)
@@ -316,7 +323,7 @@ def disable_pricing_rule(
     rule = db.get(PricingRule, rule_id)
     if rule is None:
         raise ApiError(404, "RESOURCE_NOT_FOUND", f"Không tìm thấy quy tắc giá id={rule_id}.")
-    require_facility_access(user, rule.facility_id)
+    require_facility_access(user, rule.facility_id, db=db)
 
     before = _pricing_rule_payload(db, rule)
     rule.is_active = False
@@ -359,12 +366,15 @@ def list_vouchers(
             get_facility_or_404(db, facility_id)
             stmt = stmt.where(or_(Voucher.facility_id == facility_id, Voucher.facility_id.is_(None)))
     elif user is not None and (user.role in MANAGER_ROLES or user.role == "STAFF"):
-        target_facility = facility_id if facility_id is not None else user.facility_id
-        if target_facility is not None:
-            enforce_facility_scope(user, target_facility)
-            stmt = stmt.where(or_(Voucher.facility_id == target_facility, Voucher.facility_id.is_(None)))
+        if facility_id is not None:
+            enforce_facility_scope(user, facility_id, db=db)
+            stmt = stmt.where(or_(Voucher.facility_id == facility_id, Voucher.facility_id.is_(None)))
         else:
-            stmt = stmt.where(Voucher.facility_id.is_(None))
+            allowed_ids = get_user_facility_ids(db, user)
+            if allowed_ids:
+                stmt = stmt.where(or_(Voucher.facility_id.in_(allowed_ids), Voucher.facility_id.is_(None)))
+            else:
+                stmt = stmt.where(Voucher.facility_id.is_(None))
     else:
         if facility_id is not None:
             get_facility_or_404(db, facility_id)
@@ -392,7 +402,7 @@ def create_voucher(
     if payload.facility_id is None:
         require_super_admin(user)
     else:
-        require_facility_access(user, payload.facility_id)
+        require_facility_access(user, payload.facility_id, db=db)
         get_facility_or_404(db, payload.facility_id)
 
     code = payload.code.strip().upper()
@@ -474,7 +484,7 @@ def disable_voucher(
     if voucher.facility_id is None:
         require_super_admin(user)
     else:
-        require_facility_access(user, voucher.facility_id)
+        require_facility_access(user, voucher.facility_id, db=db)
 
     before = _voucher_payload(voucher)
     voucher.is_active = False

@@ -61,6 +61,18 @@ class Facility(Base):
     courts: Mapped[list["Court"]] = relationship(back_populates="facility")
 
 
+class FacilityStaff(Base):
+    __tablename__ = "facility_staffs"
+    __table_args__ = (UniqueConstraint("user_id", "facility_id", name="uq_facility_staff"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    facility_id: Mapped[int] = mapped_column(ForeignKey("facilities.id"), index=True)
+    role_in_facility: Mapped[str] = mapped_column(String(24))  # STAFF / MANAGER / BRANCH_MANAGER
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+
+
 class Court(Base):
     __tablename__ = "courts"
 

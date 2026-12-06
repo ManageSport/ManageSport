@@ -13,10 +13,13 @@ from ..models import PosProduct
 from ..schemas import ProductCreateRequest, ProductUpdateRequest, ServiceAddRequest
 from ..security import (
     CurrentUser,
+    MANAGER_ROLES,
+    STAFF_ROLES,
+    SUPER_ADMIN_ROLES,
     enforce_booking_access,
-    enforce_facility_scope,
     get_current_user,
     require_roles,
+    verify_facility_access,
 )
 from ..serializers import booking_detail
 from ..services import pos_service
@@ -35,7 +38,7 @@ def list_products(
     db: Session = Depends(get_db),
 ):
     get_facility_or_404(db, facility_id)
-    can_manage = user is not None and user.role in ("STAFF", "MANAGER", "ADMIN")
+    can_manage = user is not None and user.role in (STAFF_ROLES | MANAGER_ROLES | SUPER_ADMIN_ROLES)
     products = pos_service.list_products(
         db,
         facility_id,
@@ -55,7 +58,7 @@ def create_product(
     db: Session = Depends(get_db),
 ):
     get_facility_or_404(db, facility_id)
-    enforce_facility_scope(user, facility_id)
+    verify_facility_access(db, user, facility_id, allow_staff=False)
     data = pos_service.create_product(db, user, facility_id, payload, request)
     db.commit()
     return success(data, get_trace_id(request))
@@ -73,7 +76,7 @@ def update_product(
     product = db.get(PosProduct, product_id)
     if product is None:
         raise ApiError(404, "RESOURCE_NOT_FOUND", f"Không tìm thấy sản phẩm id={product_id}.")
-    enforce_facility_scope(user, product.facility_id)
+    verify_facility_access(db, user, product.facility_id, allow_staff=False)
     data = pos_service.update_product(db, user, product, payload, request)
     db.commit()
     return success(data, get_trace_id(request))
@@ -90,7 +93,7 @@ def add_services(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_facility_scope(user, booking.facility_id)
+        verify_facility_access(db, user, booking.facility_id, allow_staff=True)
         data = pos_service.add_services(db, user, booking, payload, request)
         db.commit()
     return success(data, get_trace_id(request))
@@ -107,7 +110,7 @@ def remove_service(
 ):
     with serialized_write():
         booking = get_booking_or_404(db, booking_id)
-        enforce_facility_scope(user, booking.facility_id)
+        verify_facility_access(db, user, booking.facility_id, allow_staff=True)
         data = pos_service.remove_service(db, user, booking, item_id, request)
         db.commit()
     return success(data, get_trace_id(request))
@@ -122,5 +125,5 @@ def get_invoice(
     db: Session = Depends(get_db),
 ):
     booking = get_booking_or_404(db, booking_id)
-    enforce_booking_access(user, booking)
+    enforce_booking_access(user, booking, db=db)
     return success(pos_service.get_invoice(db, booking), get_trace_id(request))

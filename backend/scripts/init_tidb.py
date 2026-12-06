@@ -72,7 +72,7 @@ def ensure_database(*, reset: bool = False) -> None:
 def init_schema_and_seed() -> bool:
     from app.db import SessionLocal, engine
     from app.models import Base
-    from app.seed import seed_database
+    from app.seed import backfill_facility_staffs, seed_database
 
     Base.metadata.create_all(bind=engine)
     print("[tidb] Schema synchronized via Base.metadata.create_all()")
@@ -80,6 +80,12 @@ def init_schema_and_seed() -> bool:
     db = SessionLocal()
     try:
         seeded = seed_database(db, demo_history=True)
+        backfilled = backfill_facility_staffs(db)
+        if backfilled > 0:
+            db.commit()
+            print(f"[tidb] Backfilled {backfilled} missing facility_staffs rows.")
+        else:
+            print("[tidb] facility_staffs already in sync (0 rows backfilled).")
     finally:
         db.close()
 

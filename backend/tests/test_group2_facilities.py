@@ -103,14 +103,14 @@ def test_update_facility_scoping_and_audit(client, auth):
     assert json.loads(log.before_json)["name"] == "Sân bóng Mini Phú Thọ"
     assert json.loads(log.after_json)["name"] == "Sân bóng Phú Thọ Pro"
 
-    # Other-branch manager gets 403 INSUFFICIENT_PERMISSION
+    # Other-branch manager gets 403 FACILITY_ACCESS_DENIED
     denied = client.patch(
         "/api/v1/facilities/1",
         json={"name": "Hack Name"},
         headers=auth["manager2"],
     )
     assert denied.status_code == 403
-    assert denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert denied.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     # Nonexistent facility -> 404
     not_found = client.patch(
@@ -194,7 +194,7 @@ def test_create_court_composite_and_cross_facility_validation(client, auth, cour
         headers=auth["manager2"],
     )
     assert denied.status_code == 403
-    assert denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert denied.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
 
 def test_update_court_status_and_audit(client, auth):
@@ -229,7 +229,7 @@ def test_update_court_status_and_audit(client, auth):
         headers=auth["manager2"],
     )
     assert denied.status_code == 403
-    assert denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert denied.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
 
 def test_court_block_conflicts_and_delete(client, auth):
@@ -338,7 +338,7 @@ def test_court_block_conflicts_and_delete(client, auth):
     # Other-branch manager cannot delete block -> 403
     del_denied = client.delete(f"/api/v1/court-blocks/{block_id}", headers=auth["manager2"])
     assert del_denied.status_code == 403
-    assert del_denied.json()["error"]["code"] == "INSUFFICIENT_PERMISSION"
+    assert del_denied.json()["error"]["code"] == "FACILITY_ACCESS_DENIED"
 
     # Own manager deletes block -> 200 + audit log + slot freed
     del_ok = client.delete(f"/api/v1/court-blocks/{block_id}", headers=auth["manager1"])

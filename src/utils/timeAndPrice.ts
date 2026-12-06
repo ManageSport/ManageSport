@@ -184,9 +184,13 @@ export function calculatePriceBreakdown(
     }
   }
 
-  const normalAmount = (normalSlots * court.pricing.normalRatePerHour) / 2;
-  const peakAmount = (peakSlots * court.pricing.peakRatePerHour) / 2;
-  const lightingAmount = (lightingSlots * court.pricing.lightingSurchargePerHour) / 2;
+  const normalRate = court?.pricing?.normalRatePerHour ?? 0;
+  const peakRate = court?.pricing?.peakRatePerHour ?? normalRate;
+  const lightingRate = court?.pricing?.lightingSurchargePerHour ?? 0;
+
+  const normalAmount = (normalSlots * normalRate) / 2;
+  const peakAmount = (peakSlots * peakRate) / 2;
+  const lightingAmount = (lightingSlots * lightingRate) / 2;
   const subtotal = normalAmount + peakAmount + lightingAmount;
 
   let discountAmount = 0;
@@ -233,7 +237,11 @@ export function getSlotCellInfo(
   maintenanceBlocks: MaintenanceBlock[],
   availability?: ApiAvailabilityResponse | null
 ): SlotCellInfo {
-  const directMaint = maintenanceBlocks.find(
+  const safeCourts = Array.isArray(allCourts) ? allCourts : [];
+  const safeBookings = Array.isArray(bookings) ? bookings : [];
+  const safeBlocks = Array.isArray(maintenanceBlocks) ? maintenanceBlocks : [];
+
+  const directMaint = safeBlocks.find(
     (m) =>
       m.courtId === court.id &&
       m.date === date &&
@@ -241,7 +249,7 @@ export function getSlotCellInfo(
       slot < m.startSlot + m.slotCount
   );
 
-  const activeBookings = bookings.filter(
+  const activeBookings = safeBookings.filter(
     (b) =>
       b.date === date &&
       b.status !== 'CANCELLED' &&
@@ -258,11 +266,20 @@ export function getSlotCellInfo(
   );
 
   // 0. Prefer live backend availability when present for this facility + date
-  if (availability && availability.date === date) {
+  if (availability && availability.date === date && Array.isArray(availability.courts)) {
     const availCourt = availability.courts.find((c) => String(c.court_id) === court.id);
-    if (availCourt) {
+    const availSlots = Array.isArray(availCourt?.slots) ? availCourt.slots : [];
+    if (availCourt && availSlots.length > 0) {
       const targetTime = slotToTime(slot);
-      const availSlot = availCourt.slots.find((s) => s.start_time === targetTime);
+      // Match exact start_time OR range containment (supports 60-min slot_step_minutes facilities)
+      const availSlot = availSlots.find(
+        (s) =>
+          s.start_time === targetTime ||
+          (Boolean(s.start_time) &&
+            Boolean(s.end_time) &&
+            s.start_time <= targetTime &&
+            targetTime < s.end_time)
+      );
       if (availSlot) {
         if (availSlot.status === 'PAST') {
           if (directBooking) {
@@ -311,10 +328,14 @@ export function getSlotCellInfo(
           // Try to find linked court/booking details for rich tooltip
           const linkedIds: string[] = [];
           if (court.parentCourtId) linkedIds.push(court.parentCourtId);
-          if (court.parentCourtIds) linkedIds.push(...court.parentCourtIds);
-          if (court.childCourtIds) linkedIds.push(...court.childCourtIds);
+          if (Array.isArray(court.parentCourtIds)) {
+            for (const pid of court.parentCourtIds) {
+              if (!linkedIds.includes(pid)) linkedIds.push(pid);
+            }
+          }
+          if (Array.isArray(court.childCourtIds)) linkedIds.push(...court.childCourtIds);
           for (const linkedId of linkedIds) {
-            const linkedCourt = allCourts.find((c) => c.id === linkedId);
+            const linkedCourt = safeCourts.find((c) => c.id === linkedId);
             if (!linkedCourt) continue;
             const linkedBooking = activeBookings.find(
               (b) =>
@@ -343,6 +364,9 @@ export function getSlotCellInfo(
         if (availSlot.status === 'AVAILABLE') {
           return { status: 'AVAILABLE', price: availSlot.price };
         }
+      } else {
+        // Slot is outside facility's open_time..close_time returned by backend (e.g., 22:00-23:00 for a 22:00-closing venue)
+        return { status: 'PAST', reason: 'Ngoài giờ mở cửa' };
       }
     }
   }
@@ -366,15 +390,15 @@ export function getSlotCellInfo(
   // 3. Linked court check (parent or children)
   const linkedIds: string[] = [];
   if (court.parentCourtId) linkedIds.push(court.parentCourtId);
-  if (court.parentCourtIds) {
+  if (Array.isArray(court.parentCourtIds)) {
     for (const pid of court.parentCourtIds) {
       if (!linkedIds.includes(pid)) linkedIds.push(pid);
     }
   }
-  if (court.childCourtIds) linkedIds.push(...court.childCourtIds);
+  if (Array.isArray(court.childCourtIds)) linkedIds.push(...court.childCourtIds);
 
   for (const linkedId of linkedIds) {
-    const linkedCourt = allCourts.find((c) => c.id === linkedId);
+    const linkedCourt = safeCourts.find((c) => c.id === linkedId);
     if (!linkedCourt) continue;
 
     const linkedBooking = activeBookings.find(
@@ -392,7 +416,7 @@ export function getSlotCellInfo(
       };
     }
 
-    const linkedMaint = maintenanceBlocks.find(
+    const linkedMaint = safeBlocks.find(
       (m) =>
         m.courtId === linkedId &&
         m.date === date &&

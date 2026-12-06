@@ -12,7 +12,9 @@ export const ManagerDashboard: React.FC = () => {
     role,
     roleConfig,
     activeTab,
+    assignedFacilities,
     assignedFacilityId,
+    setAssignedFacilityId,
     adminFacilityFilter,
     setAdminFacilityFilter,
     facilities,
@@ -40,7 +42,22 @@ export const ManagerDashboard: React.FC = () => {
     ? assignedFacilityId
     : adminFacilityFilter;
 
-  const assignedFacility = facilities.find((f) => f.id === assignedFacilityId);
+  const managerScopedFacilities =
+    assignedFacilities.length > 0
+      ? assignedFacilities.map((af) => {
+          const matched = facilities.find((f) => f.id === af.facilityId);
+          return {
+            id: af.facilityId,
+            name: matched?.name ?? af.facilityName,
+          };
+        })
+      : facilities
+          .filter((f) => f.id === assignedFacilityId)
+          .map((f) => ({ id: f.id, name: f.name }));
+
+  const assignedFacility =
+    managerScopedFacilities.find((f) => f.id === assignedFacilityId) ??
+    facilities.find((f) => f.id === assignedFacilityId);
   const filteredFacility =
     effectiveFacilityId !== 'ALL'
       ? facilities.find((f) => f.id === effectiveFacilityId)
@@ -88,6 +105,25 @@ export const ManagerDashboard: React.FC = () => {
           </h1>
           <p className="mt-0.5 text-xs text-slate-500 sm:text-sm">{roleConfig.description}</p>
         </div>
+
+        {/* Branch Manager restricted dropdown (only when assigned > 1 facility) */}
+        {role === 'BRANCH_MANAGER' && managerScopedFacilities.length > 1 && (
+          <div className="flex items-center gap-2">
+            <label className="text-xs font-bold text-slate-500">Cơ sở phụ trách:</label>
+            <select
+              aria-label="Chọn cơ sở phụ trách"
+              value={assignedFacilityId}
+              onChange={(e) => setAssignedFacilityId(e.target.value)}
+              className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-bold text-emerald-900 outline-none focus:border-emerald-500"
+            >
+              {managerScopedFacilities.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {/* Super Admin quick facility filter (hidden on SYSTEM_ADMIN which is always chain-wide) */}
         {role === 'SUPER_ADMIN' && activeTab !== 'SYSTEM_ADMIN' && (

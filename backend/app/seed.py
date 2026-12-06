@@ -15,6 +15,7 @@ from .models import (
     Court,
     CourtComposition,
     Facility,
+    FacilityStaff,
     Payment,
     PosProduct,
     PricingRule,
@@ -23,7 +24,7 @@ from .models import (
 )
 from .pricing import compute_price
 from .schemas import BookingItemIn
-from .security import hash_password
+from .security import MANAGER_ROLES, STAFF_ROLES, hash_password
 from .services.booking_service import _assign_slots
 from .timeutil import combine, hhmm_to_minutes, now_naive, today_vn
 
@@ -558,12 +559,44 @@ def price_deposit(facility: Facility, grand_total: int) -> int:
     return (grand_total * facility.deposit_rate_bps + 5000) // 10_000
 
 
+def backfill_facility_staffs(db: Session) -> int:
+    """Đảm bảo mọi user STAFF/MANAGER/BRANCH_MANAGER có facility_id đều có bản ghi trong facility_staffs."""
+    scoped_roles = tuple(MANAGER_ROLES | STAFF_ROLES)
+    scoped_users = db.scalars(
+        select(User).where(User.role.in_(scoped_roles), User.facility_id.is_not(None))
+    ).all()
+    created = 0
+    for user in scoped_users:
+        exists = db.scalar(
+            select(FacilityStaff.id)
+            .where(
+                FacilityStaff.user_id == user.id,
+                FacilityStaff.facility_id == user.facility_id,
+            )
+            .limit(1)
+        )
+        if exists is None:
+            db.add(
+                FacilityStaff(
+                    user_id=user.id,
+                    facility_id=user.facility_id,
+                    role_in_facility=user.role,
+                    is_active=True,
+                )
+            )
+            created += 1
+    if created > 0:
+        db.flush()
+    return created
+
+
 def seed_database(db: Session, *, demo_history: bool = True, force: bool = False) -> bool:
     init_db()
     if not force and db.scalar(select(User).limit(1)):
         return False
     facilities = _seed_facilities(db)
     users = _seed_users(db, facilities)
+    backfill_facility_staffs(db)
     courts = _seed_courts(db, facilities)
     _seed_pricing(db, facilities, courts)
     products = _seed_products(db, facilities)
